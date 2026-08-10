@@ -19,6 +19,7 @@ import sqlite3
 import subprocess
 import time
 import argparse
+import json
 from datetime import datetime, timezone
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -413,6 +414,60 @@ def cmd_ping():
         print(f"❌ Failed to reach core script: {e}")
 
 
+def cmd_json(conn):
+    """Outputs raw JSON metrics for passive polling."""
+    metrics = {
+        "active_bans": 0,
+        "ipv4_bans": 0,
+        "ipv6_bans": 0,
+        "persistent_bans": 0,
+        "ban_rate_24h": 0.0,
+        "unban_rate_24h": 0.0,
+        "net_growth_rate": 0.0,
+        "total_historical_bans": 0
+    }
+
+    try:
+        # 1. Fetch current database cache metrics
+        bans = get_active_bans(conn)
+        metrics["active_bans"] = len(bans)
+        metrics["ipv4_bans"] = sum(1 for row in bans if ":" not in row[0])
+        metrics["ipv6_bans"] = sum(1 for row in bans if ":" in row[0])
+        metrics["persistent_bans"] = sum(1 for row in bans if row[1] == float("inf"))
+
+        # 2. Fetch historical log metrics
+        if os.path.exists(HISTORY_DB_PATH):
+            with sqlite3.connect(HISTORY_DB_PATH) as h_conn:
+                now_ts = time.time()
+                day_ago = now_ts - 86400
+
+                cur = h_conn.execute(
+                    "SELECT COUNT(*) FROM decisions WHERE action = 'ban' AND timestamp >= ?",
+                    (day_ago,)
+                )
+                bans_per_hour = cur.fetchone()[0] / 24.0
+
+                cur = h_conn.execute(
+                    "SELECT COUNT(*) FROM decisions WHERE action = 'unban' AND timestamp >= ?",
+                    (day_ago,)
+                )
+                unbans_per_hour = cur.fetchone()[0] / 24.0
+
+                cur = h_conn.execute("SELECT COUNT(*) FROM decisions WHERE action = 'ban'")
+                total_hist = cur.fetchone()[0]
+
+                metrics["ban_rate_24h"] = round(bans_per_hour, 2)
+                metrics["unban_rate_24h"] = round(unbans_per_hour, 2)
+                metrics["net_growth_rate"] = round(bans_per_hour - unbans_per_hour, 2)
+                metrics["total_historical_bans"] = total_hist
+
+        # 3. Output strictly valid JSON for
+        print(json.dumps(metrics))
+
+    except Exception as e:
+        print(json.dumps({"error": str(e)}))
+
+
 def main():
     parser = argparse.ArgumentParser(description="Manage caddy-watch bans")
     sub = parser.add_subparsers(dest="command", help="Command")
@@ -446,6 +501,9 @@ def main():
     # ping
     sub.add_parser("ping", help="Ping the main process to check health status")
 
+    # json
+    sub.add_parser("json", help="Dump raw JSON metrics")
+
     args = parser.parse_args()
 
     if not os.path.exists(DB_PATH):
@@ -473,6 +531,8 @@ def main():
         cmd_history(HISTORY_DB_PATH, hours=args.hours)
     elif args.command == "ping":
         cmd_ping()
+    elif args.command == "json":
+        cmd_json(conn)
     else:
         parser.print_help()
 
