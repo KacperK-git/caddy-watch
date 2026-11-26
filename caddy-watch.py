@@ -16,6 +16,7 @@ from datetime import datetime, timezone
 import queue
 import signal
 import socket
+import ipaddress
 
 
 def timestamp() -> str:
@@ -639,14 +640,49 @@ class CaddyWatch:
             logger = parsed.get("logger", "")
             if not logger.startswith("http.log.access"):
                 return
-            remote = parsed.get("request", {}).get("remote_addr", "")
-            if not remote:
+            # OLD: Caddy versions prior to 2.5 used remote_addr.
+            # remote = parsed.get("request", {}).get("remote_addr", "")
+            # if not remote:
+            #     return
+            # ip_match = re.match(r"^(\S+?)(?::\d+)?$", remote)
+            # if not ip_match:
+            #     return
+            # ip = ip_match.group(1)
+            # ip = ip.strip("[]")
+
+            # NEW: Caddy >= 2.5 provides the IP and port separately.
+            # Use remote_ip because Caddy directly receives connections.
+            remote = parsed.get("request", {}).get("remote_ip", "")
+
+            if not isinstance(remote, str) or not remote:
                 return
-            ip_match = re.match(r"^(\S+?)(?::\d+)?$", remote)
-            if not ip_match:
+
+            # Reject scoped IPv6 addresses.
+            if "%" in remote:
                 return
-            ip = ip_match.group(1)
-            ip = ip.strip("[]")
+
+            # Validate the address before passing it to the rule engine.
+            try:
+                address = ipaddress.ip_address(remote)
+            except ValueError:
+                self._log_error(f"Invalid remote IP in access log: {remote!r}")
+                return
+
+            # Normalize IPv4-mapped IPv6 addresses to ordinary IPv4.
+            if isinstance(address, ipaddress.IPv6Address):
+                if address.ipv4_mapped is not None:
+                    address = address.ipv4_mapped
+
+            # Never automatically ban loopback or special-purpose addresses.
+            if (
+                    address.is_loopback
+                    or address.is_unspecified
+                    or address.is_multicast
+                    or address.is_link_local
+            ):
+                return
+
+            ip = str(address)
 
             # Extract event time from Caddy JSON (ts is a Unix float)
             event_time = parsed.get("ts")
