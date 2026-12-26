@@ -89,6 +89,11 @@ def load_config(config_path: str) -> dict:
     return merged
 
 
+# An active ban is only replaced by one that lasts at least this much longer (seconds).
+# Otherwise every further hit would extend it a little.
+MIN_BAN_EXTENSION = 3600
+
+
 class NoopDecisionLogger:
     """Replacement that does nothing (history DB disabled)."""
     def log_ban(self, ip, rule_desc, duration, timestamp):
@@ -260,16 +265,17 @@ class NftablesManager:
 
         print(f"[{timestamp()}] Banning IP {ip} (nftables {family} set {set_name})")
 
-        # Build the command payload
-        cmd = ["nft", "add", "element", family, "filter", set_name, "{", ip]
-        if duration > 0:
-            cmd.extend(["timeout", f"{duration}s"])
-        cmd.append("}")
-
-        result = subprocess.run(cmd, capture_output=True, text=True)
-
-        # Safely ignore "File exists" if the IP is already in the set
-        if result.returncode != 0 and "File exists" not in result.stderr:
+        # Replace the element, because "add" alone may not change the timeout of an existing one.
+        # The first "add" keeps "delete" from failing if the IP is not in the set yet.
+        element = f"element {family} filter {set_name}"
+        timeout = f" timeout {duration}s" if duration > 0 else ""
+        commands = (
+            f"add {element} {{ {ip} }}\n"
+            f"delete {element} {{ {ip} }}\n"
+            f"add {element} {{ {ip}{timeout} }}\n"
+        )
+        result = subprocess.run(["nft", "-f", "-"], input=commands, capture_output=True, text=True)
+        if result.returncode != 0:
             print(f"[{timestamp()}] ERROR: nft ban failed: {result.stderr.strip()}", file=sys.stderr)
 
     def unban_ip(self, ip: str):
@@ -322,7 +328,14 @@ class Database:
         self.conn.execute("""
             CREATE INDEX IF NOT EXISTS idx_rule_hits_cleanup ON rule_hits (timestamp)
         """)
+        # Index for counting the hits of one IP and rule
+        self.conn.execute("""
+            CREATE INDEX IF NOT EXISTS idx_rule_hits_lookup ON rule_hits (ip, rule_id, timestamp)
+        """)
         self.conn.execute("PRAGMA journal_mode=WAL")
+        self.conn.commit()
+
+    def commit(self):
         self.conn.commit()
 
     def close(self):
@@ -333,15 +346,14 @@ class Database:
         self.conn.execute("DELETE FROM rule_hits WHERE timestamp < ?", (now - window,))
         self.conn.commit()
 
-    def add_hit(self, ip: str, rule_id: int, ts: float = None):
-        hit_time = ts if ts is not None else time.time()
+    def add_hit(self, ip: str, rule_id: str, ts: float):
+        """Store a hit. The caller commits, so that many hits can share one transaction."""
         self.conn.execute(
             "INSERT INTO rule_hits (ip, rule_id, timestamp) VALUES (?, ?, ?)",
-            (ip, rule_id, hit_time),
+            (ip, rule_id, ts),
         )
-        self.conn.commit()
 
-    def count_recent_hits(self, ip: str, rule_id: int, window: float, now: float) -> int:
+    def count_recent_hits(self, ip: str, rule_id: str, window: float, now: float) -> int:
         """Count the hits within the window that ends at the given time."""
         cur = self.conn.execute(
             "SELECT COUNT(*) FROM rule_hits WHERE ip = ? AND rule_id = ? AND timestamp > ?",
@@ -359,15 +371,6 @@ class Database:
             (ip, unban_time, rule_desc),
         )
         self.conn.commit()
-
-    def try_remove_expired_ban(self, ip: str, expired_unban_time: float) -> bool:
-        """Delete a ban only if its unban_time matches the expired value."""
-        cur = self.conn.execute(
-            "DELETE FROM bans WHERE ip = ? AND unban_time = ?",
-            (ip, expired_unban_time),
-        )
-        self.conn.commit()
-        return cur.rowcount > 0
 
     def remove_ban(self, ip: str):
         self.conn.execute("DELETE FROM bans WHERE ip = ?", (ip,))
@@ -416,6 +419,7 @@ class RuleEngine:
             with open(self.rules_file, "r") as f:
                 rules = json.load(f)
 
+            rule_ids = set()
             required_base = {"pattern", "threshold", "window", "ban_duration", "description"}
             for i, rule in enumerate(rules):
                 # Set defaults
@@ -426,6 +430,12 @@ class RuleEngine:
                 missing = required_base - set(rule.keys())
                 if missing:
                     raise ValueError(f"Rule {i} missing keys: {missing}")
+
+                # Hits are stored under this ID, so it must not depend on the rule's position
+                rule["_id"] = rule["description"]
+                if rule["_id"] in rule_ids:
+                    rule["_id"] += f" #{i}"
+                rule_ids.add(rule["_id"])
 
                 # Type-specific validation
                 if rule["type"] == "json_access":
@@ -459,6 +469,7 @@ class RuleEngine:
         # Compile built-in rule if used
         if len(self.rules) == 1 and "_compiled" not in self.rules[0]:
             self.rules[0]["_compiled"] = re.compile(self.rules[0]["pattern"])
+            self.rules[0]["_id"] = self.rules[0]["description"]
 
         return len(self.rules)
 
@@ -478,8 +489,8 @@ class RuleEngine:
                 return ""
             return None
 
-    def evaluate(self, parsed_log: dict) -> list[tuple[int, dict]]:
-        """Return (rule_index, rule_dict) for every matching JSON access rule."""
+    def evaluate(self, parsed_log: dict) -> list[dict]:
+        """Return every matching JSON access rule."""
         matches = []
 
         # Also check URI rules against the decoded path (/%2eenv -> /.env).
@@ -488,7 +499,7 @@ class RuleEngine:
         path, sep, query = uri.partition("?")
         decoded_uri = unquote(path) + sep + query
 
-        for idx, rule in enumerate(self.rules):
+        for rule in self.rules:
             if rule.get("type") != "json_access":
                 continue
             value = self.extract_field(parsed_log, rule["field"])
@@ -498,22 +509,22 @@ class RuleEngine:
             if not found and rule["field"] == "request.uri" and decoded_uri != uri:
                 found = rule["_compiled"].search(decoded_uri)
             if found:
-                matches.append((idx, rule))
+                matches.append(rule)
         return matches
 
-    def evaluate_plaintext(self, line: str) -> list[tuple[int, dict, str]]:
+    def evaluate_plaintext(self, line: str) -> list[tuple[dict, str]]:
         """
-        Return (rule_index, rule_dict, ip_address) for every matching plaintext rule.
+        Return (rule_dict, ip_address) for every matching plaintext rule.
         The IP is extracted from the named group 'ip' in the regex.
         """
         hits = []
-        for idx, rule in enumerate(self.rules):
+        for rule in self.rules:
             if rule.get("type") != "plaintext":
                 continue
             m = rule["_compiled"].search(line)
             if m:
                 ip = m.group("ip")
-                hits.append((idx, rule, ip))
+                hits.append((rule, ip))
         return hits
 
     def max_window(self) -> int:
@@ -669,7 +680,7 @@ class CaddyWatch:
         # Binary files are split on b"\n" only. str.splitlines() also splits on
         # characters like U+0085, which a client can put into a header.
         self._log_file.seek(self.last_offset)
-        for line in self._log_file:
+        for count, line in enumerate(self._log_file, start=1):
             if not line.endswith(b"\n") or self._shutdown_event.is_set():
                 break   # Leave an incomplete last line for the next poll
             self.last_offset += len(line)
@@ -677,8 +688,11 @@ class CaddyWatch:
                 self._process_line(line.decode("utf-8", errors="replace"))
             except Exception as e:
                 self._log_error(f"Failed to process line: {e}")
+            if count % 1000 == 0:
+                self.db.commit()    # Don't lock the database during a long backlog
             if self.last_offset >= size:
                 break
+        self.db.commit()
 
     def _poll_log(self):
         """Read new log lines, following log rotation and container recreation."""
@@ -701,32 +715,40 @@ class CaddyWatch:
     def _log_error(self, msg: str):
         print(f"[{timestamp()}] ERROR: {msg}", file=sys.stderr)
 
-    def _handle_matches(self, ip: str, matched: list[tuple[int, dict]],
+    def _handle_matches(self, ip: str, matched: list[dict],
                         event_time: float = None):
         """
         Process rule matches for a given IP - ban if threshold exceeded.
+        If several rules trigger, the longest ban wins.
         event_time: Unix timestamp of the log line (or None to use current time).
         """
         now = event_time if event_time is not None else time.time()
 
-        for rule_idx, rule in matched:
-            self.db.add_hit(ip, rule_idx, now)  # use actual event time
-            count = self.db.count_recent_hits(ip, rule_idx, rule["window"], now)
-            if count >= rule["threshold"]:
-                ban_duration = rule["ban_duration"]
-                unban_time = now + ban_duration if ban_duration > 0 else float("inf")
-                remaining = unban_time - time.time()
-                if remaining <= 0:
-                    continue    # Old event, the ban would already be over
+        triggered = []
+        for rule in matched:
+            self.db.add_hit(ip, rule["_id"], now)  # use actual event time
+            if self.db.count_recent_hits(ip, rule["_id"], rule["window"], now) >= rule["threshold"]:
+                triggered.append(rule)
+        if not triggered:
+            return
 
-                existing = self.db.get_ban(ip)
-                if existing:
-                    self._log(f"IP {ip} already banned, skipping new hit.")
-                    continue
+        def ban_length(r):
+            return r["ban_duration"] if r["ban_duration"] > 0 else math.inf
 
-                self.db.add_ban(ip, unban_time, rule["description"])
-                self.nft.ban_ip(ip, math.ceil(remaining) if ban_duration > 0 else 0)
-                self.decision_log.log_ban(ip, rule["description"], ban_duration, now)
+        rule = max(triggered, key=ban_length)
+        unban_time = now + ban_length(rule)
+        remaining = unban_time - time.time()
+        if remaining <= 0:
+            return      # Old event, the ban would already be over
+
+        existing = self.db.get_ban(ip)
+        if existing and existing[0] > time.time() and unban_time <= existing[0] + MIN_BAN_EXTENSION:
+            self._log(f"IP {ip} already banned, skipping new hit.")
+            return
+
+        self.db.add_ban(ip, unban_time, rule["description"])
+        self.nft.ban_ip(ip, 0 if remaining == math.inf else math.ceil(remaining))
+        self.decision_log.log_ban(ip, rule["description"], rule["ban_duration"], now)
 
     def _process_line(self, line: str):
         line = line.strip()
@@ -773,10 +795,10 @@ class CaddyWatch:
 
     def _process_plaintext(self, text: str, event_time: float = None):
         """Apply the plaintext rules to a log message."""
-        for rule_idx, rule, raw_ip in self.rules_engine.evaluate_plaintext(text):
+        for rule, raw_ip in self.rules_engine.evaluate_plaintext(text):
             ip = normalize_ip(raw_ip)
             if ip is not None:
-                self._handle_matches(ip, [(rule_idx, rule)], event_time)
+                self._handle_matches(ip, [rule], event_time)
 
     @staticmethod
     def _event_time(entry: dict) -> float | None:
@@ -784,24 +806,12 @@ class CaddyWatch:
         ts = entry.get("ts")
         return ts if isinstance(ts, (int, float)) else None
 
-    def _unban_loop(self):
-        unban_db = Database(self.db_path, dry_run=self.dry_run)
-        try:
-            while not self._shutdown_event.is_set():
-                self._shutdown_event.wait(self.unban_check_interval)
-                if self._shutdown_event.is_set():
-                    break
-                if self.dry_run:
-                    continue
-                now = time.time()
-                expired = unban_db.get_expired_bans(now)  # (ip, unban_time)
-                for ip, expired_time in expired:
-                    if unban_db.try_remove_expired_ban(ip, expired_time):
-                        # The ban was still in its expired state - safe to clean up
-                        self.nft.unban_ip(ip)
-                        self.decision_log.log_unban(ip, time.time())
-        finally:
-            unban_db.close()
+    def _unban_expired(self):
+        """Remove expired bans from the database and the firewall."""
+        for ip, _ in self.db.get_expired_bans(time.time()):
+            self.db.remove_ban(ip)
+            self.nft.unban_ip(ip)
+            self.decision_log.log_unban(ip, time.time())
 
     def run(self):
         # Root check (unless dry-run)
@@ -828,10 +838,6 @@ class CaddyWatch:
             for ip, _ in self.db.get_active_bans():
                 self.nft.ban_ip(ip, duration=0)
 
-        # Start unban thread
-        unban_thread = threading.Thread(target=self._unban_loop, daemon=True)
-        unban_thread.start()
-
         # Signal handlers
         def handle_shutdown(signum, frame):
             self._log("Shutdown signal received. Stopping gracefully.", force=True)
@@ -853,9 +859,14 @@ class CaddyWatch:
         else:
             self._log("Log file not found, will wait for it.")
 
+        next_unban_check = 0
         try:
             while not self._shutdown_event.is_set():
                 try:
+                    if time.monotonic() >= next_unban_check:
+                        self._unban_expired()
+                        next_unban_check = time.monotonic() + self.unban_check_interval
+
                     self._poll_log()
                     self._save_checkpoint()
 
@@ -874,7 +885,6 @@ class CaddyWatch:
             # Graceful shutdown
             self._log("Shutting down workers...", force=True)
             self._shutdown_event.set()
-            unban_thread.join(timeout=10)
             self._save_checkpoint()
             self.db.close()
             self.decision_log.shutdown()
