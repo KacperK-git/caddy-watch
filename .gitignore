@@ -6,4 +6,7 @@ __pycache__/
 *.db-wal
 *.db-shm
 rules.json
+rules.prod.json
 *.txt
+*.sock
+.idea/

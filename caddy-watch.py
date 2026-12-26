@@ -17,10 +17,45 @@ import queue
 import signal
 import socket
 import ipaddress
+from urllib.parse import unquote
 
 
 def timestamp() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+
+
+def parse_json(text: str):
+    """Return the decoded JSON value, or None if text is not valid JSON."""
+    try:
+        return json.loads(text)
+    except ValueError:
+        return None
+
+
+def normalize_ip(value: str) -> str | None:
+    """Return the canonical form of an IP, or None if it is invalid or must never be banned."""
+    # Scoped IPv6 addresses (fe80::1%eth0) are rejected as well.
+    if not isinstance(value, str) or "%" in value:
+        return None
+    try:
+        address = ipaddress.ip_address(value.strip("[]"))
+    except ValueError:
+        return None
+
+    # Normalize IPv4-mapped IPv6 addresses to ordinary IPv4.
+    if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped:
+        address = address.ipv4_mapped
+
+    # Never automatically ban loopback or special-purpose addresses.
+    if (
+            address.is_loopback
+            or address.is_unspecified
+            or address.is_multicast
+            or address.is_link_local
+    ):
+        return None
+    return str(address)
+
 
 def load_config(config_path: str) -> dict:
     """Load configuration from a JSON file, returning a dict with defaults."""
@@ -437,18 +472,31 @@ class RuleEngine:
                 return ", ".join(obj)
             return str(obj)
         except (KeyError, TypeError):
+            # Treat a missing User-Agent header like an empty one.
+            if field == "request.headers.User-Agent":
+                return ""
             return None
 
     def evaluate(self, parsed_log: dict) -> list[tuple[int, dict]]:
         """Return (rule_index, rule_dict) for every matching JSON access rule."""
         matches = []
+
+        # Also check URI rules against the decoded path (/%2eenv -> /.env).
+        # The query stays encoded, or ordinary searches would look like exploits.
+        uri = self.extract_field(parsed_log, "request.uri") or ""
+        path, sep, query = uri.partition("?")
+        decoded_uri = unquote(path) + sep + query
+
         for idx, rule in enumerate(self.rules):
             if rule.get("type") != "json_access":
                 continue
             value = self.extract_field(parsed_log, rule["field"])
             if value is None:
                 continue
-            if rule["_compiled"].search(value):
+            found = rule["_compiled"].search(value)
+            if not found and rule["field"] == "request.uri" and decoded_uri != uri:
+                found = rule["_compiled"].search(decoded_uri)
+            if found:
                 matches.append((idx, rule))
         return matches
 
@@ -556,6 +604,7 @@ class CaddyWatch:
         # State for log tailing
         self.last_inode = None
         self.last_offset = 0
+        self._partial_lines = {}    # stream name -> start of a line split by Docker
 
     def _ensure_checkpoint_table(self):
         """Create the checkpoint table (single row) in the history DB."""
@@ -620,88 +669,60 @@ class CaddyWatch:
         if not line:
             return
 
-        # Try JSON access-log parsing first
-        parsed = None
-        try:
-            raw = json.loads(line)
-        except json.JSONDecodeError:
-            pass
-        else:
-            if isinstance(raw, dict) and "log" in raw and isinstance(raw["log"], str):
-                try:
-                    parsed = json.loads(raw["log"])
-                except json.JSONDecodeError:
-                    pass
-            else:
-                parsed = raw
+        entry = parse_json(line)
 
-        if parsed is not None:
-            # JSON access log path
-            logger = parsed.get("logger", "")
-            if not logger.startswith("http.log.access"):
+        # Unwrap Docker's envelope. Docker splits lines longer than 16 KB into
+        # several records, and only the last one ends with a newline.
+        if isinstance(entry, dict) and isinstance(entry.get("log"), str):
+            stream = entry.get("stream")
+            text = self._partial_lines.pop(stream, "") + entry["log"]
+            if not text.endswith("\n"):
+                self._partial_lines[stream] = text
                 return
-            # OLD: Caddy versions prior to 2.5 used remote_addr.
-            # remote = parsed.get("request", {}).get("remote_addr", "")
-            # if not remote:
-            #     return
-            # ip_match = re.match(r"^(\S+?)(?::\d+)?$", remote)
-            # if not ip_match:
-            #     return
-            # ip = ip_match.group(1)
-            # ip = ip.strip("[]")
+            line = text.strip()
+            entry = parse_json(line)
 
-            # NEW: Caddy >= 2.5 provides the IP and port separately.
-            # Use remote_ip because Caddy directly receives connections.
-            remote = parsed.get("request", {}).get("remote_ip", "")
-
-            if not isinstance(remote, str) or not remote:
+        if isinstance(entry, dict):
+            logger = entry.get("logger")
+            if not isinstance(logger, str):
                 return
+            if logger.startswith("http.log.access"):
+                self._process_access_log(entry)
+            elif logger == "http.stdlib":
+                # TLS handshake errors. Match only the message, never the whole
+                # line, so that client-supplied text can't trigger these rules.
+                self._process_plaintext(str(entry.get("msg", "")))
+        elif entry is None:
+            self._process_plaintext(line)
 
-            # Reject scoped IPv6 addresses.
-            if "%" in remote:
-                return
-
-            # Validate the address before passing it to the rule engine.
-            try:
-                address = ipaddress.ip_address(remote)
-            except ValueError:
-                self._log_error(f"Invalid remote IP in access log: {remote!r}")
-                return
-
-            # Normalize IPv4-mapped IPv6 addresses to ordinary IPv4.
-            if isinstance(address, ipaddress.IPv6Address):
-                if address.ipv4_mapped is not None:
-                    address = address.ipv4_mapped
-
-            # Never automatically ban loopback or special-purpose addresses.
-            if (
-                    address.is_loopback
-                    or address.is_unspecified
-                    or address.is_multicast
-                    or address.is_link_local
-            ):
-                return
-
-            ip = str(address)
-
-            # Extract event time from Caddy JSON (ts is a Unix float)
-            event_time = parsed.get("ts")
-            if event_time is None:
-                event_time = time.time()
-
-            matched = self.rules_engine.evaluate(parsed)
-            if matched:
-                self._handle_matches(ip, matched, event_time)
+    def _process_access_log(self, entry: dict):
+        """Apply the JSON rules to a Caddy access log entry."""
+        # Caddy >= 2.5 provides the IP and port separately.
+        # Use remote_ip because Caddy directly receives connections.
+        ip = normalize_ip(entry.get("request", {}).get("remote_ip"))
+        if ip is None:
             return
 
-        # Not JSON - try plaintext rules
-        plain_matches = self.rules_engine.evaluate_plaintext(line)
+        # Extract event time from Caddy JSON (ts is a Unix float)
+        event_time = entry.get("ts")
+        if event_time is None:
+            event_time = time.time()
+
+        matched = self.rules_engine.evaluate(entry)
+        if matched:
+            self._handle_matches(ip, matched, event_time)
+
+    def _process_plaintext(self, text: str):
+        """Apply the plaintext rules to a log message."""
+        plain_matches = self.rules_engine.evaluate_plaintext(text)
         if not plain_matches:
             return
 
         now = time.time()
         for rule_idx, rule, ip in plain_matches:
-            ip = ip.strip("[]")
+            ip = normalize_ip(ip)
+            if ip is None:
+                continue
             self.db.add_hit(ip, rule_idx)
             count = self.db.count_recent_hits(ip, rule_idx, rule["window"])
             if count >= rule["threshold"]:
@@ -816,22 +837,16 @@ class CaddyWatch:
                         with open(self.log_path, "rb") as f:
                             f.seek(self.last_offset)
                             raw = f.read(current_size - self.last_offset)
-                            # Temporarily update offset to the end of the current read
-                            self.last_offset = f.tell()
 
-                        # keepends=True is critical here so we can check for '\n'
-                        lines = raw.decode("utf-8", errors="replace").splitlines(keepends=True)
+                        # Leave an incomplete last line for the next poll
+                        raw = raw[:raw.rfind(b"\n") + 1]
+                        self.last_offset += len(raw)
 
-                        for i, line in enumerate(lines):
-                            # If this is the last line in the chunk and it lacks a newline, it's incomplete
-                            if i == len(lines) - 1 and not line.endswith('\n'):
-                                # Rewind the offset by the byte length of this partial string
-                                self.last_offset -= len(line.encode("utf-8"))
-                                break
-
+                        # Split on b"\n" only. str.splitlines() also splits on characters
+                        # like U+0085, which a client can put into a header.
+                        for line in raw.split(b"\n"):
                             try:
-                                # Strip the trailing newline before processing
-                                self._process_line(line.strip())
+                                self._process_line(line.decode("utf-8", errors="replace"))
                             except Exception as e:
                                 self._log_error(f"Failed to process line: {e}")
 
