@@ -20,12 +20,14 @@ import subprocess
 import time
 import argparse
 import json
+import math
 from datetime import datetime, timezone
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 DB_PATH = os.path.join(SCRIPT_DIR, "caddy-watch.db")
 HISTORY_DB_PATH = os.path.join(SCRIPT_DIR, "caddy-watch-history.db")
 SOCKET_PATH = os.path.join(SCRIPT_DIR, "caddy-watch.sock")
+NFT_TABLE = "inet caddy_watch"      # Must match caddy-watch.py
 
 
 def format_duration(seconds):
@@ -49,73 +51,51 @@ def format_duration(seconds):
     return " ".join(parts)
 
 
-def get_ban_set_ips(family):
-    """Return set of IP addresses currently in the given nftables ban set."""
-    set_name = "banned_ipv4" if family == "ip" else "banned_ipv6"
-    try:
-        output = subprocess.run(
-            ["nft", "list", "set", family, "filter", set_name],
-            capture_output=True, text=True, check=True
-        ).stdout
-    except subprocess.CalledProcessError:
-        return set()
-
-    ips = set()
-    # Isolating items listed inside elements = { ... }
-    match = re.search(r'elements\s*=\s*\{([^}]+)\}', output)
-    if not match:
-        return ips
-
-    for item in match.group(1).split(","):
-        tokens = item.strip().split()
-        if tokens:
-            ip = tokens[0]
-            if "." in ip or ":" in ip:
-                ips.add(ip)
-    return ips
+def ban_set_name(ip):
+    return "banned_ipv6" if ":" in ip else "banned_ipv4"
 
 
-def get_ban_set_counters(family):
-    """Return dict IP -> (packets, bytes) from the ban set elements."""
-    counters = {}
-    set_name = "banned_ipv4" if family == "ip" else "banned_ipv6"
-    try:
-        output = subprocess.run(
-            ["nft", "list", "set", family, "filter", set_name],
-            capture_output=True, text=True, check=True
-        ).stdout
-    except subprocess.CalledProcessError:
-        return counters
+def get_firewall_bans():
+    """Return dict IP -> (packets, bytes, has_timeout) from both nftables ban sets."""
+    bans = {}
+    for set_name in ("banned_ipv4", "banned_ipv6"):
+        result = subprocess.run(["nft", "list", "set", *NFT_TABLE.split(), set_name],
+                                capture_output=True, text=True)
+        if result.returncode != 0:
+            print(f"❌ Can't read the nftables table '{NFT_TABLE}'. Is caddy-watch running?")
+            sys.exit(1)
 
-    match = re.search(r'elements\s*=\s*\{([^}]+)\}', output)
-    if not match:
-        return counters
+        # Isolating items listed inside elements = { ... }
+        match = re.search(r'elements\s*=\s*\{([^}]+)\}', result.stdout)
+        for item in match.group(1).split(",") if match else []:
+            ip = item.split()[0]
+            packets = re.search(r'packets\s+(\d+)', item)
+            size = re.search(r'bytes\s+(\d+)', item)
+            bans[ip] = (int(packets.group(1)) if packets else 0,
+                        int(size.group(1)) if size else 0,
+                        "timeout" in item)
+    return bans
 
-    for item in match.group(1).split(","):
-        tokens = item.strip().split()
-        if tokens:
-            ip = tokens[0]
-            if "." in ip or ":" in ip:
-                pkt_match = re.search(r'packets\s+(\d+)', item)
-                bytes_match = re.search(r'bytes\s+(\d+)', item)
-                packets = int(pkt_match.group(1)) if pkt_match else 0
-                byt = int(bytes_match.group(1)) if bytes_match else 0
-                counters[ip] = (packets, byt)
-    return counters
+
+def ban_ip(ip: str, unban_time: float) -> bool:
+    """Add the IP to the nftables ban set with its remaining time, or fix an existing entry."""
+    element = f"element {NFT_TABLE} {ban_set_name(ip)}"
+    timeout = "" if unban_time == math.inf else f" timeout {max(1, math.ceil(unban_time - time.time()))}s"
+    commands = (
+        f"add {element} {{ {ip} }}\n"
+        f"delete {element} {{ {ip} }}\n"
+        f"add {element} {{ {ip}{timeout} }}\n"
+    )
+    return subprocess.run(["nft", "-f", "-"], input=commands, capture_output=True, text=True).returncode == 0
 
 
 def unban_ip(ip: str):
     """Remove the IP from the nftables ban set."""
-    family = "ip6" if ":" in ip else "ip"
-    set_name = "banned_ipv6" if family == "ip6" else "banned_ipv4"
-    try:
-        subprocess.run(
-            ["nft", "delete", "element", family, "filter", set_name, f"{{ {ip} }}"],
-            check=True, capture_output=True, text=True
-        )
-        return True
-    except subprocess.CalledProcessError:
-        return False
+    result = subprocess.run(
+        ["nft", "delete", "element", *NFT_TABLE.split(), ban_set_name(ip), f"{{ {ip} }}"],
+        capture_output=True, text=True
+    )
+    return result.returncode == 0
 
 
 def load_rules():
@@ -245,56 +225,43 @@ def cmd_list(conn):
 
 def cmd_sync(conn, repair=False):
     """Check consistency between DB and nftables sets, optionally fix."""
-    now = time.time()
-    db_ips = {row[0] for row in conn.execute("SELECT ip FROM bans WHERE unban_time > ?", (now,))}
-    nft_v4 = get_ban_set_ips("ip")
-    nft_v6 = get_ban_set_ips("ip6")
-    all_nft = nft_v4 | nft_v6
+    db_bans = {ip: unban_time for ip, unban_time, _ in get_active_bans(conn)}
+    nft_bans = get_firewall_bans()
 
-    missing_in_nft = db_ips - all_nft
-    orphan_in_nft = all_nft - db_ips
+    missing_in_nft = db_bans.keys() - nft_bans.keys()
+    orphan_in_nft = nft_bans.keys() - db_bans.keys()
+    # Timed bans that never expire in the firewall, or the other way round
+    wrong_timeout = {ip for ip in db_bans.keys() & nft_bans.keys()
+                     if (db_bans[ip] != math.inf) != nft_bans[ip][2]}
 
-    if not missing_in_nft and not orphan_in_nft:
-        print("✅ Database and nftables sets are in sync.")
+    if not missing_in_nft and not orphan_in_nft and not wrong_timeout:
+        print(f"✅ Database and nftables sets are in sync ({len(db_bans)} bans).")
         return
 
-    if missing_in_nft:
-        print(f"⚠️  IPs in database but missing from nftables sets ({len(missing_in_nft)}):")
-        for ip in sorted(missing_in_nft):
-            print(f"   {ip}")
-        if repair:
-            print("Adding missing nftables set elements...")
-            for ip in sorted(missing_in_nft):
-                family = "ip6" if ":" in ip else "ip"
-                set_name = "banned_ipv6" if family == "ip6" else "banned_ipv4"
-                subprocess.run(
-                    ["nft", "add", "element", family, "filter", set_name, f"{{ {ip} }}"],
-                    capture_output=True, text=True
-                )
-                print(f"   ➕ Added {ip}")
-        else:
-            print("   Run with --repair to fix automatically.")
+    for title, ips in (("in database but missing from nftables sets", missing_in_nft),
+                       ("with a wrong timeout in nftables sets", wrong_timeout),
+                       ("in nftables sets but missing from database", orphan_in_nft)):
+        if ips:
+            print(f"⚠️  IPs {title} ({len(ips)}):")
+            for ip in sorted(ips):
+                print(f"   {ip}")
 
-    if orphan_in_nft:
-        print(f"⚠️  IPs in nftables sets but missing from database ({len(orphan_in_nft)}):")
-        for ip in sorted(orphan_in_nft):
-            print(f"   {ip}")
-        if repair:
-            print("Removing orphan nftables elements...")
-            for ip in sorted(orphan_in_nft):
-                if unban_ip(ip):
-                    print(f"   🗑️  Removed {ip}")
-        else:
-            print("   Run with --repair to remove them.")
+    if not repair:
+        print("Run with --repair to fix automatically.")
+        return
+
+    print("Repairing nftables sets...")
+    for ip in sorted(missing_in_nft | wrong_timeout):
+        print(f"   ➕ Added {ip}" if ban_ip(ip, db_bans[ip]) else f"   ❌ Failed to add {ip}")
+    for ip in sorted(orphan_in_nft):
+        print(f"   🗑️  Removed {ip}" if unban_ip(ip) else f"   ❌ Failed to remove {ip}")
 
 
 def cmd_stats(conn, top_n=10):
     bans = get_active_bans(conn)
     print(f"Active bans in database: {len(bans)}")
 
-    v4_counters = get_ban_set_counters("ip")
-    v6_counters = get_ban_set_counters("ip6")
-    all_counters = {**v4_counters, **v6_counters}
+    all_counters = {ip: (pkt, byt) for ip, (pkt, byt, _) in get_firewall_bans().items()}
     total_packets = sum(pkt for pkt, _ in all_counters.values())
     total_bytes = sum(byt for _, byt in all_counters.values())
     print(f"Total dropped packets (since element addition): {total_packets}")
@@ -331,11 +298,9 @@ def cmd_test(conn, ip):
     else:
         print("📋 Database: not banned (or ban expired)")
 
-    family = "ip6" if ":" in ip else "ip"
-    nft_ips = get_ban_set_ips(family)
-    if ip in nft_ips:
-        counters = get_ban_set_counters(family)
-        pkt, byt = counters.get(ip, (0, 0))
+    nft_bans = get_firewall_bans()
+    if ip in nft_bans:
+        pkt, byt, _ = nft_bans[ip]
         print(f"🔒 nftables set: BLOCKED ({pkt} packets, {byt} bytes dropped)")
     else:
         print(f"🔓 nftables set: not blocked")

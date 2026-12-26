@@ -179,123 +179,119 @@ class DecisionLogger:
 
 
 class NftablesManager:
-    """Create/manage a dedicated 'ban' chain and sets in nftables for IPv4 and IPv6."""
+    """
+    Manages a dedicated nftables table that holds the banned IPs.
+    No other firewall rules are touched, and tools like Docker, ufw or iptables don't touch this table.
+    """
+    TABLE = "inet caddy_watch"
 
     def __init__(self, dry_run: bool = False):
         self.dry_run = dry_run
 
-    def init_ban_chain(self):
-        """Ensure that ip/ip6 filter ban chains and sets exist and are jumped to."""
-        self._ensure_chain_and_set("ip")
-        self._ensure_chain_and_set("ip6")
+    def _run(self, commands: str) -> bool:
+        """Apply nft commands as one transaction: either all of them take effect or none."""
+        try:
+            result = subprocess.run(["nft", "-f", "-"], input=commands,
+                                    capture_output=True, text=True, timeout=30)
+            error = result.stderr if result.returncode != 0 else None
+        except (OSError, subprocess.SubprocessError) as e:
+            error = str(e)
+        if error is not None:
+            print(f"[{timestamp()}] ERROR: nft failed: {error.strip()[:500]}", file=sys.stderr)
+        return error is None
 
-    def _ensure_chain_and_set(self, family: str):
+    @staticmethod
+    def _set_name(ip: str) -> str:
+        return "banned_ipv6" if ":" in ip else "banned_ipv4"
+
+    @staticmethod
+    def _element(ip: str, unban_time: float) -> str:
+        """Return a set element that expires at unban_time (inf = never)."""
+        if unban_time == math.inf:
+            return ip
+        return f"{ip} timeout {max(1, math.ceil(unban_time - time.time()))}s"
+
+    def rebuild(self, bans: list[tuple[str, float]]) -> bool:
+        """Create the table with exactly these (ip, unban_time) bans, replacing an existing one."""
         if self.dry_run:
-            print(f"[SIMULATE] Setup nftables ban chain and sets for {family}")
-            return
+            print(f"[SIMULATE] Setup nftables table {self.TABLE} with {len(bans)} ban(s)")
+            return True
 
-        set_name = "banned_ipv4" if family == "ip" else "banned_ipv6"
-        addr_type = "ipv4_addr" if family == "ip" else "ipv6_addr"
-
-        # 1. Create filter table if missing
-        subprocess.run(["nft", "add", "table", family, "filter"], capture_output=True)
-
-        # 2. Create input/forward base chains with hooks if missing
-        for chain, hook, prio in [("input", "input", "0"), ("forward", "forward", "0")]:
-            check = subprocess.run(
-                ["nft", "list", "chain", family, "filter", chain],
-                capture_output=True
+        # "add" keeps "delete" from failing if the table doesn't exist yet
+        commands = f"add table {self.TABLE}\ndelete table {self.TABLE}\ntable {self.TABLE} {{\n"
+        for set_name, addr_type in (("banned_ipv4", "ipv4_addr"), ("banned_ipv6", "ipv6_addr")):
+            elements = [self._element(ip, t) for ip, t in bans if self._set_name(ip) == set_name]
+            commands += f"set {set_name} {{\ntype {addr_type}\nflags timeout\ncounter\n"
+            if elements:
+                commands += f"elements = {{ {', '.join(elements)} }}\n"
+            commands += "}\n"
+        for hook in ("input", "forward"):
+            # Priority -10 runs before the usual filter chains (0)
+            commands += (
+                f"chain {hook} {{\n"
+                f"type filter hook {hook} priority -10; policy accept;\n"
+                f"ip saddr @banned_ipv4 counter drop\n"
+                f"ip6 saddr @banned_ipv6 counter drop\n"
+                f"}}\n"
             )
-            if check.returncode != 0:
-                subprocess.run([
-                    "nft", "add", "chain", family, "filter", chain,
-                    "{", "type", "filter", "hook", hook, "priority", f"{prio};",
-                    "policy", "accept;", "}"
-                ], capture_output=True)
+        return self._run(commands + "}\n")
 
-        # 3. Ensure the SET exists with timeout support
-        subprocess.run([
-            "nft", "add", "set", family, "filter", set_name,
-            "{", "type", addr_type + ";", "flags", "timeout;", "}"
-        ], capture_output=True)
-
-        # 4. Ensure ban chain exists
-        check_chain = subprocess.run(
-            ["nft", "list", "chain", family, "filter", "ban"],
-            capture_output=True
-        )
-        if check_chain.returncode != 0:
-            subprocess.run(["nft", "add", "chain", family, "filter", "ban"], capture_output=True)
-
-        # 5. Flush existing rules in the ban chain (Wipes out old legacy O(N) rules!)
-        subprocess.run(["nft", "flush", "chain", family, "filter", "ban"], capture_output=True)
-
-        # 6. Add the single O(1) set-based drop rule
-        addr_key = "ip saddr" if family == "ip" else "ip6 saddr"
-        subprocess.run([
-            "nft", "add", "rule", family, "filter", "ban",
-            addr_key, "@" + set_name, "counter", "drop"
-        ], capture_output=True)
-
-        # 7. Ensure jump from input and forward base chains to the ban chain
-        for base_chain in ("input", "forward"):
-            chain_check = subprocess.run(
-                ["nft", "list", "chain", family, "filter", base_chain],
-                capture_output=True, text=True
-            )
-            if "jump ban" not in chain_check.stdout:
-                insert = subprocess.run([
-                    "nft", "insert", "rule", family, "filter", base_chain,
-                    "position", "1", "jump", "ban"
-                ], capture_output=True)
-                if insert.returncode != 0:
-                    subprocess.run([
-                        "nft", "add", "rule", family, "filter", base_chain, "jump", "ban"
-                    ], capture_output=True)
-
-    def ban_ip(self, ip: str, duration: int = 0):
-        """Add an IP to the appropriate nftables set with an optional timeout."""
-        family = "ip6" if ":" in ip else "ip"
-        set_name = "banned_ipv6" if family == "ip6" else "banned_ipv4"
-
+    def is_active(self) -> bool:
+        """Check that the table still exists (e.g. 'nft flush ruleset' removes it)."""
         if self.dry_run:
-            timeout_str = f" timeout {duration}s" if duration > 0 else ""
-            print(f"[SIMULATE] nft add element {family} filter {set_name} {{ {ip}{timeout_str} }}")
-            return
+            return True
+        return subprocess.run(["nft", "list", "chain", *self.TABLE.split(), "input"],
+                              capture_output=True, timeout=30).returncode == 0
 
-        print(f"[{timestamp()}] Banning IP {ip} (nftables {family} set {set_name})")
+    def ban_ip(self, ip: str, unban_time: float) -> bool:
+        """Add an IP to the ban set, or change the timeout of an existing ban."""
+        element = f"element {self.TABLE} {self._set_name(ip)}"
+        if self.dry_run:
+            print(f"[SIMULATE] nft add {element} {{ {self._element(ip, unban_time)} }}")
+            return True
 
-        # Replace the element, because "add" alone may not change the timeout of an existing one.
-        # The first "add" keeps "delete" from failing if the IP is not in the set yet.
-        element = f"element {family} filter {set_name}"
-        timeout = f" timeout {duration}s" if duration > 0 else ""
-        commands = (
+        print(f"[{timestamp()}] Banning IP {ip}")
+        # Replace the element, because "add" alone may not change the timeout of an existing one
+        return self._run(
             f"add {element} {{ {ip} }}\n"
             f"delete {element} {{ {ip} }}\n"
-            f"add {element} {{ {ip}{timeout} }}\n"
+            f"add {element} {{ {self._element(ip, unban_time)} }}\n"
         )
-        result = subprocess.run(["nft", "-f", "-"], input=commands, capture_output=True, text=True)
-        if result.returncode != 0:
-            print(f"[{timestamp()}] ERROR: nft ban failed: {result.stderr.strip()}", file=sys.stderr)
 
-    def unban_ip(self, ip: str):
-        """Remove an IP from the appropriate nftables set."""
-        family = "ip6" if ":" in ip else "ip"
-        set_name = "banned_ipv6" if family == "ip6" else "banned_ipv4"
-
+    def unban_ip(self, ip: str) -> bool:
+        """Remove an IP from the ban set. It is not an error if it's already gone."""
+        element = f"element {self.TABLE} {self._set_name(ip)}"
         if self.dry_run:
-            print(f"[SIMULATE] nft delete element {family} filter {set_name} {{ {ip} }}")
-            return
+            print(f"[SIMULATE] nft delete {element} {{ {ip} }}")
+            return True
 
-        print(f"[{timestamp()}] Unbanning IP {ip} from nftables set {set_name}")
+        print(f"[{timestamp()}] Unbanning IP {ip}")
+        return self._run(f"add {element} {{ {ip} }}\ndelete {element} {{ {ip} }}\n")
 
-        result = subprocess.run([
-            "nft", "delete", "element", family, "filter", set_name, "{", ip, "}"
-        ], capture_output=True, text=True)
+    def remove_legacy_rules(self):
+        """Remove the ban chain and sets that older versions added to the shared filter tables."""
+        for family, set_name in (("ip", "banned_ipv4"), ("ip6", "banned_ipv6")):
+            legacy_set = subprocess.run(["nft", "list", "set", family, "filter", set_name],
+                                        capture_output=True, timeout=30)
+            if legacy_set.returncode != 0:
+                continue
 
-        # Ignore errors if the element was already removed by the kernel's native timeout
-        if result.returncode != 0 and "does not exist" not in result.stderr and "No such file" not in result.stderr:
-            print(f"[{timestamp()}] ERROR: nft unban failed: {result.stderr.strip()}", file=sys.stderr)
+            print(f"[{timestamp()}] Removing the old ban rules from table {family} filter")
+            commands = ""
+            for chain in ("input", "forward"):
+                result = subprocess.run(["nft", "-j", "list", "chain", family, "filter", chain],
+                                        capture_output=True, text=True, timeout=30)
+                for item in (parse_json(result.stdout) or {}).get("nftables", []):
+                    rule = item.get("rule", {})
+                    if {"jump": {"target": "ban"}} in rule.get("expr", []):
+                        commands += f"delete rule {family} filter {chain} handle {rule['handle']}\n"
+            commands += (
+                f"add chain {family} filter ban\n"     # In case only the set is left
+                f"flush chain {family} filter ban\n"
+                f"delete chain {family} filter ban\n"
+                f"delete set {family} filter {set_name}\n"
+            )
+            self._run(commands)
 
 
 class Database:
@@ -737,8 +733,7 @@ class CaddyWatch:
 
         rule = max(triggered, key=ban_length)
         unban_time = now + ban_length(rule)
-        remaining = unban_time - time.time()
-        if remaining <= 0:
+        if unban_time <= time.time():
             return      # Old event, the ban would already be over
 
         existing = self.db.get_ban(ip)
@@ -746,8 +741,12 @@ class CaddyWatch:
             self._log(f"IP {ip} already banned, skipping new hit.")
             return
 
+        if not self.nft.ban_ip(ip, unban_time):
+            # The table was probably removed by something else. Restore it and try again.
+            if not self._restore_bans() or not self.nft.ban_ip(ip, unban_time):
+                self._log_error(f"Could not ban {ip}, will retry on its next hit.")
+                return
         self.db.add_ban(ip, unban_time, rule["description"])
-        self.nft.ban_ip(ip, 0 if remaining == math.inf else math.ceil(remaining))
         self.decision_log.log_ban(ip, rule["description"], rule["ban_duration"], now)
 
     def _process_line(self, line: str):
@@ -806,6 +805,18 @@ class CaddyWatch:
         ts = entry.get("ts")
         return ts if isinstance(ts, (int, float)) else None
 
+    def _restore_bans(self) -> bool:
+        """Load all active bans from the database into the firewall."""
+        bans = []
+        for ip, unban_time in self.db.get_active_bans():
+            if normalize_ip(ip) == ip:
+                bans.append((ip, unban_time))
+            else:
+                self._log(f"Removing invalid ban entry {ip!r}", force=True)
+                self.db.remove_ban(ip)
+        self._log(f"Loading {len(bans)} ban(s) into the firewall.", force=True)
+        return self.nft.rebuild(bans)
+
     def _unban_expired(self):
         """Remove expired bans from the database and the firewall."""
         for ip, _ in self.db.get_expired_bans(time.time()):
@@ -834,9 +845,10 @@ class CaddyWatch:
 
         # Init nftables and re-apply existing bans
         if not self.dry_run:
-            self.nft.init_ban_chain()
-            for ip, _ in self.db.get_active_bans():
-                self.nft.ban_ip(ip, duration=0)
+            if not self._restore_bans():
+                self._log_error("Could not set up nftables.")
+                sys.exit(1)
+            self.nft.remove_legacy_rules()
 
         # Signal handlers
         def handle_shutdown(signum, frame):
@@ -865,6 +877,9 @@ class CaddyWatch:
                 try:
                     if time.monotonic() >= next_unban_check:
                         self._unban_expired()
+                        if not self.nft.is_active():
+                            self._log_error("The nftables table is gone, restoring it.")
+                            self._restore_bans()
                         next_unban_check = time.monotonic() + self.unban_check_interval
 
                     self._poll_log()
