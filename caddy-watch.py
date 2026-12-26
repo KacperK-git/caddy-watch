@@ -20,6 +20,9 @@ import socket
 import ipaddress
 from urllib.parse import unquote
 
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+SOCKET_PATH = os.path.join(SCRIPT_DIR, "caddy-watch.sock")
+
 
 def timestamp() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
@@ -58,35 +61,54 @@ def normalize_ip(value: str) -> str | None:
     return str(address)
 
 
-def load_config(config_path: str) -> dict:
-    """Load configuration from a JSON file, returning a dict with defaults."""
-    script_dir = os.path.dirname(os.path.abspath(__file__))
-    default_config = {
-        "poll_interval": 5,
+def resolve_path(path: str) -> str:
+    """Look up a relative path in the current directory first, then next to this script."""
+    if os.path.exists(path):
+        return os.path.abspath(path)
+    return os.path.join(SCRIPT_DIR, path)   # An absolute path stays unchanged
+
+
+def load_config(config_path: str = None) -> dict:
+    """
+    Load configuration from a JSON file, returning a dict with defaults.
+    Exits if the file is invalid, because running without e.g. the allowlist could ban the wrong IPs.
+    """
+    config = {
+        "poll_interval": 1,
         "unban_check_interval": 600,
         "container_name": "caddy",
         "log_path": None,                # None - auto-detect from Docker
         "history_db_enable": True,
         "resume_progress": True,         # inode checkpointing
-        "rules_file": os.path.join(script_dir, "rules.json"),
-        "db_path": os.path.join(script_dir, "caddy-watch.db"),
-        "history_db_path": os.path.join(script_dir, "caddy-watch-history.db"),
+        "allowlist": [],                 # IPs and networks that are never banned
+        "rules_file": os.path.join(SCRIPT_DIR, "rules.json"),
+        "db_path": os.path.join(SCRIPT_DIR, "caddy-watch.db"),
+        "history_db_path": os.path.join(SCRIPT_DIR, "caddy-watch-history.db"),
     }
 
-    if not os.path.isfile(config_path):
-        print(f"[{timestamp()}] Config file '{config_path}' not found, using defaults.")
-        return default_config
+    path = resolve_path(config_path or "config.json")
+    if os.path.isfile(path):
+        try:
+            with open(path, "r") as f:
+                config.update(json.load(f))     # User values override defaults
+        except (OSError, ValueError, TypeError) as e:
+            sys.exit(f"[{timestamp()}] ERROR: Could not read config '{path}': {e}")
+        print(f"[{timestamp()}] Using config '{path}'.")
+    elif config_path:
+        sys.exit(f"[{timestamp()}] ERROR: Config file '{config_path}' not found.")
+    else:
+        print(f"[{timestamp()}] No config.json found, using defaults.")
 
+    for key in ("poll_interval", "unban_check_interval"):
+        if not isinstance(config[key], (int, float)) or config[key] <= 0:
+            sys.exit(f"[{timestamp()}] ERROR: '{key}' must be a positive number.")
     try:
-        with open(config_path, "r") as f:
-            user_config = json.load(f)
-    except (json.JSONDecodeError, IOError) as e:
-        print(f"[{timestamp()}] ERROR reading config: {e}, using defaults.", file=sys.stderr)
-        return default_config
-
-    # Merge: user values override defaults
-    merged = {**default_config, **user_config}
-    return merged
+        config["allowlist"] = [ipaddress.ip_network(entry, strict=False) for entry in config["allowlist"]]
+    except (ValueError, TypeError) as e:
+        sys.exit(f"[{timestamp()}] ERROR: Invalid 'allowlist': {e}")
+    for key in ("rules_file", "db_path", "history_db_path"):
+        config[key] = resolve_path(config[key])
+    return config
 
 
 # An active ban is only replaced by one that lasts at least this much longer (seconds).
@@ -397,75 +419,59 @@ class RuleEngine:
         self.rules = []
 
     def load(self):
-        if not os.path.isfile(self.rules_file):
-            print(f"[{timestamp()}] rules.json not found - using built‑in minimal rule.")
-            self.rules = [
-                {
-                    "type": "json_access",
-                    "field": "request.uri",
-                    "pattern": "/search\\?q=",
-                    "threshold": 10,
-                    "window": 300,
-                    "ban_duration": 1800,
-                    "description": "Excessive search queries",
-                    "tags": ["search"],
-                }
-            ]
-        else:
-            with open(self.rules_file, "r") as f:
-                rules = json.load(f)
+        with open(self.rules_file, "r") as f:
+            rules = json.load(f)
 
-            rule_ids = set()
-            required_base = {"pattern", "threshold", "window", "ban_duration", "description"}
-            for i, rule in enumerate(rules):
-                # Set defaults
-                rule.setdefault("type", "json_access")
-                rule.setdefault("tags", [])
+        rule_ids = set()
+        required_base = {"pattern", "threshold", "window", "ban_duration", "description"}
+        for i, rule in enumerate(rules):
+            # Set defaults
+            rule.setdefault("type", "json_access")
+            rule.setdefault("tags", [])
 
-                # Validate common keys
-                missing = required_base - set(rule.keys())
-                if missing:
-                    raise ValueError(f"Rule {i} missing keys: {missing}")
+            # Validate common keys
+            missing = required_base - set(rule.keys())
+            if missing:
+                raise ValueError(f"Rule {i} missing keys: {missing}")
 
-                # Hits are stored under this ID, so it must not depend on the rule's position
-                rule["_id"] = rule["description"]
-                if rule["_id"] in rule_ids:
-                    rule["_id"] += f" #{i}"
-                rule_ids.add(rule["_id"])
+            # Hits are stored under this ID, so it must not depend on the rule's position
+            rule["_id"] = rule["description"]
+            if rule["_id"] in rule_ids:
+                rule["_id"] += f" #{i}"
+            rule_ids.add(rule["_id"])
 
-                # Type-specific validation
-                if rule["type"] == "json_access":
-                    if "field" not in rule:
-                        raise ValueError(f"Rule {i} (json_access): missing 'field'")
-                    if rule["field"] not in self.SUPPORTED_FIELDS:
-                        raise ValueError(f"Rule {i}: unsupported field '{rule['field']}'")
-                    try:
-                        rule["_compiled"] = re.compile(rule["pattern"])
-                    except re.error as e:
-                        raise ValueError(f"Rule {i}: invalid regex '{rule['pattern']}': {e}")
+            if rule["threshold"] < 1 or rule["window"] <= 0 or rule["ban_duration"] < 0:
+                raise ValueError(f"Rule {i}: threshold and window must be positive, "
+                                 f"and ban_duration must be 0 (permanent) or more")
 
-                elif rule["type"] == "plaintext":
-                    try:
-                        compiled = re.compile(rule["pattern"])
-                    except re.error as e:
-                        raise ValueError(f"Rule {i}: invalid regex '{rule['pattern']}': {e}")
-                    if "ip" not in compiled.groupindex:
-                        raise ValueError(
-                            f"Rule {i} (plaintext): pattern must contain a named capture group 'ip' "
-                            f"(e.g. (?P<ip>\\\\S+)) to extract the offending IP address"
-                        )
-                    rule["_compiled"] = compiled
+            # Type-specific validation
+            if rule["type"] == "json_access":
+                if "field" not in rule:
+                    raise ValueError(f"Rule {i} (json_access): missing 'field'")
+                if rule["field"] not in self.SUPPORTED_FIELDS:
+                    raise ValueError(f"Rule {i}: unsupported field '{rule['field']}'")
+                try:
+                    rule["_compiled"] = re.compile(rule["pattern"])
+                except re.error as e:
+                    raise ValueError(f"Rule {i}: invalid regex '{rule['pattern']}': {e}")
 
-                else:
-                    raise ValueError(f"Rule {i}: unknown type '{rule['type']}'. "
-                                     f"Must be 'json_access' or 'plaintext'")
+            elif rule["type"] == "plaintext":
+                try:
+                    compiled = re.compile(rule["pattern"])
+                except re.error as e:
+                    raise ValueError(f"Rule {i}: invalid regex '{rule['pattern']}': {e}")
+                if "ip" not in compiled.groupindex:
+                    raise ValueError(
+                        f"Rule {i} (plaintext): pattern must contain a named capture group 'ip' "
+                        f"(e.g. (?P<ip>\\\\S+)) to extract the offending IP address"
+                    )
+                rule["_compiled"] = compiled
 
-            self.rules = rules
+            else:
+                raise ValueError(f"Rule {i}: unknown type '{rule['type']}'. "
+                                 f"Must be 'json_access' or 'plaintext'")
 
-        # Compile built-in rule if used
-        if len(self.rules) == 1 and "_compiled" not in self.rules[0]:
-            self.rules[0]["_compiled"] = re.compile(self.rules[0]["pattern"])
-            self.rules[0]["_id"] = self.rules[0]["description"]
+        self.rules = rules
 
         return len(self.rules)
 
@@ -549,27 +555,28 @@ class LogDetector:
             raise RuntimeError(f"docker inspect failed: {e}") from e
 
 
-def start_ping_listener(socket_path):
-    """Starts a non-blocking background thread to reply to caddy-manage ping requests."""
-    if os.path.exists(socket_path):
+def start_ping_listener(get_status):
+    """Starts a non-blocking background thread that answers caddy-manage ping requests with get_status()."""
+    if os.path.exists(SOCKET_PATH):
         try:
-            os.unlink(socket_path)
+            os.unlink(SOCKET_PATH)
         except OSError:
             pass
 
     def listener():
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
-            s.bind(socket_path)
+            s.bind(SOCKET_PATH)
             s.listen(5)
             # Ensure the management script can read/write to the socket if running under different users
-            os.chmod(socket_path, 0o666)
+            os.chmod(SOCKET_PATH, 0o666)
             while True:
                 try:
                     conn, _ = s.accept()
                     with conn:
+                        conn.settimeout(2)      # An idle client must not block the others
                         data = conn.recv(1024)
                         if data == b"ping":
-                            conn.sendall(b"pong!")
+                            conn.sendall(get_status().encode())
                 except Exception:
                     pass
 
@@ -581,7 +588,6 @@ class CaddyWatch:
     def __init__(self, args: argparse.Namespace):
         self.dry_run = args.dry_run
         self.silent = args.silent
-        self.script_dir = os.path.dirname(os.path.abspath(__file__))
         self._shutdown_event = threading.Event()
 
         # Load configuration from JSON
@@ -592,6 +598,7 @@ class CaddyWatch:
         self.log_path = config["log_path"]           # None = auto-detect
         self.auto_detect_log = not self.log_path
         self.resume_progress = config["resume_progress"]
+        self.allowlist = config["allowlist"]
 
         # Paths
         self.rules_file = config["rules_file"]
@@ -614,6 +621,8 @@ class CaddyWatch:
         self.last_inode = None
         self.last_offset = 0
         self._partial_lines = {}    # stream name -> start of a line split by Docker
+        self._saved_checkpoint = None
+        self._last_poll = time.monotonic()
 
     def _ensure_checkpoint_table(self):
         """Create the checkpoint table (single row) in the history DB."""
@@ -631,17 +640,21 @@ class CaddyWatch:
         conn.close()
 
     def _save_checkpoint(self):
-        """Upsert the current inode/offset into the checkpoint table."""
+        """Upsert the current inode/offset into the checkpoint table, if it changed."""
         if not self.resume_progress or self.dry_run or self.last_inode is None:
+            return
+        checkpoint = (self.last_inode, self.last_offset, self.log_path)
+        if checkpoint == self._saved_checkpoint:
             return
         conn = sqlite3.connect(self.history_db_path)
         conn.execute(
             "INSERT OR REPLACE INTO checkpoint (id, inode, offset, log_path) "
             "VALUES (1, ?, ?, ?)",
-            (self.last_inode, self.last_offset, self.log_path)
+            checkpoint
         )
         conn.commit()
         conn.close()
+        self._saved_checkpoint = checkpoint
 
     def _load_checkpoint(self):
         """Continue at the saved offset if the checkpoint belongs to the open log file."""
@@ -686,6 +699,7 @@ class CaddyWatch:
                 self._log_error(f"Failed to process line: {e}")
             if count % 1000 == 0:
                 self.db.commit()    # Don't lock the database during a long backlog
+                self._last_poll = time.monotonic()
             if self.last_offset >= size:
                 break
         self.db.commit()
@@ -711,6 +725,17 @@ class CaddyWatch:
     def _log_error(self, msg: str):
         print(f"[{timestamp()}] ERROR: {msg}", file=sys.stderr)
 
+    def _is_allowlisted(self, ip: str) -> bool:
+        address = ipaddress.ip_address(ip)
+        return any(address in network for network in self.allowlist)
+
+    def _status(self) -> str:
+        """Answer for 'caddy-manage.py ping'."""
+        age = time.monotonic() - self._last_poll
+        if age > 30 + 10 * self.poll_interval:
+            return f"The log was last read {age:.0f}s ago. Check the output of caddy-watch."
+        return "pong!"
+
     def _handle_matches(self, ip: str, matched: list[dict],
                         event_time: float = None):
         """
@@ -718,6 +743,8 @@ class CaddyWatch:
         If several rules trigger, the longest ban wins.
         event_time: Unix timestamp of the log line (or None to use current time).
         """
+        if self._is_allowlisted(ip):
+            return
         now = event_time if event_time is not None else time.time()
 
         triggered = []
@@ -809,10 +836,10 @@ class CaddyWatch:
         """Load all active bans from the database into the firewall."""
         bans = []
         for ip, unban_time in self.db.get_active_bans():
-            if normalize_ip(ip) == ip:
+            if normalize_ip(ip) == ip and not self._is_allowlisted(ip):
                 bans.append((ip, unban_time))
             else:
-                self._log(f"Removing invalid ban entry {ip!r}", force=True)
+                self._log(f"Removing invalid or allowlisted ban entry {ip!r}", force=True)
                 self.db.remove_ban(ip)
         self._log(f"Loading {len(bans)} ban(s) into the firewall.", force=True)
         return self.nft.rebuild(bans)
@@ -840,7 +867,11 @@ class CaddyWatch:
         self._log(f"Log file: {self.log_path}")
 
         # Load rules
-        num = self.rules_engine.load()
+        try:
+            num = self.rules_engine.load()
+        except (OSError, ValueError) as e:
+            self._log_error(f"Could not load the rules: {e}")
+            sys.exit(1)
         self._log(f"Loaded {num} rule(s).")
 
         # Init nftables and re-apply existing bans
@@ -849,6 +880,7 @@ class CaddyWatch:
                 self._log_error("Could not set up nftables.")
                 sys.exit(1)
             self.nft.remove_legacy_rules()
+            start_ping_listener(self._status)
 
         # Signal handlers
         def handle_shutdown(signum, frame):
@@ -883,6 +915,7 @@ class CaddyWatch:
                         next_unban_check = time.monotonic() + self.unban_check_interval
 
                     self._poll_log()
+                    self._last_poll = time.monotonic()
                     self._save_checkpoint()
 
                     # Periodic cleanup
@@ -912,13 +945,13 @@ if __name__ == "__main__":
                         help="Simulate actions, no nftables, DB or checkpoint changes")
     parser.add_argument("--silent", action="store_true",
                         help="Suppress all output except errors")
-    parser.add_argument("--config", default="config.json",
-                        help="Path to JSON configuration file (default: config.json)")
+    parser.add_argument("--config",
+                        help="Path to JSON configuration file (default: config.json in the "
+                             "current directory or next to this script)")
     args = parser.parse_args()
 
-    SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
-    SOCKET_PATH = os.path.join(SCRIPT_DIR, "caddy-watch.sock")
-    start_ping_listener(SOCKET_PATH)
+    # Show messages in the systemd journal right away
+    sys.stdout.reconfigure(line_buffering=True)
 
     watcher = CaddyWatch(args)
     watcher.run()

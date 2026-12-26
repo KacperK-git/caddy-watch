@@ -372,7 +372,7 @@ def cmd_ping():
             if response == "pong!":
                 print("🏓 pong! (Core script is active and responding)")
             else:
-                print(f"⚠️ Received unexpected response: {response}")
+                print(f"⚠️ {response}")
     except socket.timeout:
         print("❌ Ping timed out. The core script might be frozen.")
     except Exception as e:

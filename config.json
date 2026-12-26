@@ -1,8 +1,9 @@
 {
-    "poll_interval": 5,
+    "poll_interval": 1,
     "unban_check_interval": 600,
     "container_name": "caddy",
     "log_path": null,
     "history_db_enable": true,
-    "resume_progress": true
+    "resume_progress": true,
+    "allowlist": []
 }
