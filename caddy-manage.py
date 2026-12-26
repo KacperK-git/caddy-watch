@@ -2,12 +2,12 @@
 """
 caddy-manage - advanced management for caddy-watch bans.
 Commands:
-  list             List active bans (oldest first)
+  list             List active bans (next to expire first)
   sync             Compare database vs nftables, optionally repair
   stats            Show total bans and dropped packets/bytes from nftables sets
   test <IP>        Check if an IP is currently banned
   unban <IP>       Remove a ban from database and nftables sets
-  history          Show rule hits from the last N hours (default 3)
+  history          Show bans and unbans from the last N hours (default 3)
   ping             Verify the core script is alive and responding
 """
 
@@ -15,6 +15,7 @@ import os
 import re
 import sys
 import socket
+import ipaddress
 import sqlite3
 import subprocess
 import time
@@ -24,10 +25,38 @@ import math
 from datetime import datetime, timezone
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
-DB_PATH = os.path.join(SCRIPT_DIR, "caddy-watch.db")
-HISTORY_DB_PATH = os.path.join(SCRIPT_DIR, "caddy-watch-history.db")
 SOCKET_PATH = os.path.join(SCRIPT_DIR, "caddy-watch.sock")
 NFT_TABLE = "inet caddy_watch"      # Must match caddy-watch.py
+
+
+def resolve_path(path):
+    """Look up a relative path in the current directory first, then next to this script."""
+    if os.path.exists(path):
+        return os.path.abspath(path)
+    return os.path.join(SCRIPT_DIR, path)   # An absolute path stays unchanged
+
+
+def load_db_paths(config_path):
+    """Return (db_path, history_db_path), using the same config as caddy-watch.py."""
+    config = {}
+    path = resolve_path(config_path or "config.json")
+    if os.path.isfile(path) or config_path:
+        try:
+            with open(path) as f:
+                config = json.load(f)
+        except (OSError, ValueError) as e:
+            sys.exit(f"❌ Could not read config '{path}': {e}")
+    return (resolve_path(config.get("db_path", os.path.join(SCRIPT_DIR, "caddy-watch.db"))),
+            resolve_path(config.get("history_db_path", os.path.join(SCRIPT_DIR, "caddy-watch-history.db"))))
+
+
+def ip_argument(value):
+    """Argument type that converts an IP to the form stored in the database."""
+    try:
+        address = ipaddress.ip_address(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"'{value}' is not a valid IP address") from None
+    return str(getattr(address, "ipv4_mapped", None) or address)
 
 
 def format_duration(seconds):
@@ -98,17 +127,6 @@ def unban_ip(ip: str):
     return result.returncode == 0
 
 
-def load_rules():
-    """Return list of rules from rules.json (same format as caddy-watch.py)."""
-    import json
-    rules_file = os.path.join(SCRIPT_DIR, "rules.json")
-    if os.path.isfile(rules_file):
-        with open(rules_file) as f:
-            rules = json.load(f)
-        return rules
-    return []
-
-
 def get_active_bans(conn):
     """Return list of (ip, unban_time, rule_desc) for bans not yet expired."""
     now = time.time()
@@ -121,10 +139,11 @@ def get_active_bans(conn):
 
 def remove_ban(conn, ip):
     conn.execute("DELETE FROM bans WHERE ip = ?", (ip,))
+    conn.execute("DELETE FROM rule_hits WHERE ip = ?", (ip,))   # Start counting from zero
     conn.commit()
 
 
-def cmd_list(conn):
+def cmd_list(conn, history_db_path):
     bans = get_active_bans(conn)
     line_width = 50  # Default separator line width if no bans exist
 
@@ -154,14 +173,13 @@ def cmd_list(conn):
     perm_count = sum(1 for row in bans if row[1] == float("inf"))
 
     # 3. Gather historical database metrics
-    hist_db_path = os.path.join(SCRIPT_DIR, "caddy-watch-history.db")
     bans_per_hour_24h = 0.0
     unbans_per_hour_24h = 0.0
     total_historical_bans = 0
 
-    if os.path.exists(hist_db_path):
+    if os.path.exists(history_db_path):
         try:
-            with sqlite3.connect(hist_db_path) as h_conn:
+            with sqlite3.connect(history_db_path) as h_conn:
                 now_ts = time.time()
                 day_ago = now_ts - 86400
 
@@ -182,9 +200,8 @@ def cmd_list(conn):
                 # Lifetime total bans
                 cur = h_conn.execute("SELECT COUNT(*) FROM decisions WHERE action = 'ban'")
                 total_historical_bans = cur.fetchone()[0]
-        except Exception:
-            # Fallback gracefully if history database is temporarily locked or unreadable
-            pass
+        except sqlite3.Error as e:
+            print(f"⚠️  Could not read the history database, ban rates are missing: {e}")
 
     # 4. Calculate Net Growth Rate and Database Pool Trend
     growth_rate = bans_per_hour_24h - unbans_per_hour_24h
@@ -195,12 +212,12 @@ def cmd_list(conn):
         trend_str = "🡥"
     elif growth_rate >= 0.25:
         trend_str = "▴"
-    elif growth_rate <= -0.25:
-        trend_str = "▾"
-    elif growth_rate <= -0.5:
-        trend_str = "🡦"
     elif growth_rate <= -1.0:
         trend_str = "▽"
+    elif growth_rate <= -0.5:
+        trend_str = "🡦"
+    elif growth_rate <= -0.25:
+        trend_str = "▾"
     else:
         trend_str = "-"
 
@@ -224,7 +241,7 @@ def cmd_list(conn):
 
 
 def cmd_sync(conn, repair=False):
-    """Check consistency between DB and nftables sets, optionally fix."""
+    """Check consistency between DB and nftables sets, optionally fix. Returns the exit code."""
     db_bans = {ip: unban_time for ip, unban_time, _ in get_active_bans(conn)}
     nft_bans = get_firewall_bans()
 
@@ -236,7 +253,7 @@ def cmd_sync(conn, repair=False):
 
     if not missing_in_nft and not orphan_in_nft and not wrong_timeout:
         print(f"✅ Database and nftables sets are in sync ({len(db_bans)} bans).")
-        return
+        return 0
 
     for title, ips in (("in database but missing from nftables sets", missing_in_nft),
                        ("with a wrong timeout in nftables sets", wrong_timeout),
@@ -248,13 +265,23 @@ def cmd_sync(conn, repair=False):
 
     if not repair:
         print("Run with --repair to fix automatically.")
-        return
+        return 1
 
     print("Repairing nftables sets...")
+    failed = 0
     for ip in sorted(missing_in_nft | wrong_timeout):
-        print(f"   ➕ Added {ip}" if ban_ip(ip, db_bans[ip]) else f"   ❌ Failed to add {ip}")
+        if ban_ip(ip, db_bans[ip]):
+            print(f"   ➕ Added {ip}")
+        else:
+            print(f"   ❌ Failed to add {ip}")
+            failed = 1
     for ip in sorted(orphan_in_nft):
-        print(f"   🗑️  Removed {ip}" if unban_ip(ip) else f"   ❌ Failed to remove {ip}")
+        if unban_ip(ip):
+            print(f"   🗑️  Removed {ip}")
+        else:
+            print(f"   ❌ Failed to remove {ip}")
+            failed = 1
+    return failed
 
 
 def cmd_stats(conn, top_n=10):
@@ -307,23 +334,25 @@ def cmd_test(conn, ip):
 
 
 def cmd_unban(conn, ip):
-    cur = conn.execute("SELECT ip FROM bans WHERE ip = ?", (ip,))
-    if not cur.fetchone():
-        print(f"❌ IP {ip} is not in the ban database.")
-        return
-    success = unban_ip(ip)
+    """Remove a ban from the firewall and the database. Returns the exit code."""
+    in_db = conn.execute("SELECT 1 FROM bans WHERE ip = ?", (ip,)).fetchone()
+    in_firewall = ip in get_firewall_bans()
+    if not in_db and not in_firewall:
+        print(f"❌ IP {ip} is not banned.")
+        return 1
+    if in_firewall and not unban_ip(ip):
+        print(f"❌ Could not remove {ip} from the nftables set. The ban is unchanged.")
+        return 1
     remove_ban(conn, ip)
-    if success:
-        print(f"✅ IP {ip} unblocked (nftables element removed).")
-    else:
-        print(f"⚠️  No nftables set element found, but IP removed from database.")
+    print(f"✅ IP {ip} unbanned.")
+    return 0
 
 
 def cmd_history(history_db_path, hours=3.0):
     """Show ban/unban history entries within the last N hours from the history DB."""
     if not os.path.exists(history_db_path):
         print(f"❌ History database not found at {history_db_path}.")
-        return
+        return 1
 
     conn = sqlite3.connect(history_db_path)
     now = time.time()
@@ -337,14 +366,13 @@ def cmd_history(history_db_path, hours=3.0):
         rows = cur.fetchall()
     except sqlite3.OperationalError as e:
         print(f"❌ Error reading history database: {e}")
-        conn.close()
-        return
+        return 1
     finally:
         conn.close()
 
     if not rows:
         print(f"No history within the last {hours} hours.")
-        return
+        return 0
 
     print(f"History within the last {hours} hours (newest first, total: {len(rows)}):")
     print(f"{'Time':<22} {'IP':<20} {'Action':<8} {'Duration':<12} {'Reason/Description'}")
@@ -356,13 +384,14 @@ def cmd_history(history_db_path, hours=3.0):
         if len(desc) > 30:
             desc = desc[:27] + "..."
         print(f"{time_str:<22} {ip:<20} {action.upper():<8} {dur_str:<12} {desc}")
+    return 0
 
 
 def cmd_ping():
-    """Send a ping to the running caddy-watch daemon via UNIX domain socket."""
+    """Send a ping to the running caddy-watch daemon via UNIX domain socket. Returns the exit code."""
     if not os.path.exists(SOCKET_PATH):
         print("❌ Connection socket missing. Is the core caddy-watch process running?")
-        return
+        return 1
     try:
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
             client.settimeout(2.0)
@@ -371,15 +400,16 @@ def cmd_ping():
             response = client.recv(1024).decode("utf-8").strip()
             if response == "pong!":
                 print("🏓 pong! (Core script is active and responding)")
-            else:
-                print(f"⚠️ {response}")
+                return 0
+            print(f"⚠️ {response}")
     except socket.timeout:
         print("❌ Ping timed out. The core script might be frozen.")
     except Exception as e:
         print(f"❌ Failed to reach core script: {e}")
+    return 1
 
 
-def cmd_json(conn):
+def cmd_json(conn, history_db_path):
     """Outputs raw JSON metrics for passive polling."""
     metrics = {
         "active_bans": 0,
@@ -401,8 +431,8 @@ def cmd_json(conn):
         metrics["persistent_bans"] = sum(1 for row in bans if row[1] == float("inf"))
 
         # 2. Fetch historical log metrics
-        if os.path.exists(HISTORY_DB_PATH):
-            with sqlite3.connect(HISTORY_DB_PATH) as h_conn:
+        if os.path.exists(history_db_path):
+            with sqlite3.connect(history_db_path) as h_conn:
                 now_ts = time.time()
                 day_ago = now_ts - 86400
 
@@ -426,7 +456,7 @@ def cmd_json(conn):
                 metrics["net_growth_rate"] = round(bans_per_hour - unbans_per_hour, 2)
                 metrics["total_historical_bans"] = total_hist
 
-        # 3. Output strictly valid JSON for
+        # 3. Output strictly valid JSON
         print(json.dumps(metrics))
 
     except Exception as e:
@@ -435,10 +465,13 @@ def cmd_json(conn):
 
 def main():
     parser = argparse.ArgumentParser(description="Manage caddy-watch bans")
+    parser.add_argument("--config",
+                        help="Path to the config used by caddy-watch.py (default: config.json in the "
+                             "current directory or next to this script)")
     sub = parser.add_subparsers(dest="command", help="Command")
 
     # list
-    sub.add_parser("list", help="List active bans (oldest first)")
+    sub.add_parser("list", help="List active bans (next to expire first)")
 
     # sync
     sync_parser = sub.add_parser("sync", help="Check DB vs nftables consistency")
@@ -452,11 +485,11 @@ def main():
 
     # test
     test_parser = sub.add_parser("test", help="Check if an IP is currently banned")
-    test_parser.add_argument("ip", help="IP address")
+    test_parser.add_argument("ip", type=ip_argument, help="IP address")
 
     # unban
     unban_parser = sub.add_parser("unban", help="Remove a ban for an IP")
-    unban_parser.add_argument("ip", help="IP address")
+    unban_parser.add_argument("ip", type=ip_argument, help="IP address")
 
     # history
     hist_parser = sub.add_parser("history", help="Show ban/unban logs from the last N hours")
@@ -471,38 +504,41 @@ def main():
 
     args = parser.parse_args()
 
-    if not os.path.exists(DB_PATH):
-        print(f"Database not found at {DB_PATH}. Is caddy-watch running?")
-        sys.exit(1)
+    db_path, history_db_path = load_db_paths(args.config)
+
+    # These commands work without the main database
+    if args.command == "ping":
+        return cmd_ping()
+    if args.command == "history":
+        return cmd_history(history_db_path, hours=args.hours)
+
+    if not os.path.exists(db_path):
+        print(f"Database not found at {db_path}. Is caddy-watch running?")
+        return 1
 
     # Root needed for nftables operations
     if args.command in ("sync", "unban", "test", "stats") and os.geteuid() != 0:
         print("This command requires root (nftables access). Use sudo.")
-        sys.exit(1)
+        return 1
 
-    conn = sqlite3.connect(DB_PATH)
-
-    if args.command == "list" or args.command is None:
-        cmd_list(conn)
-    elif args.command == "sync":
-        cmd_sync(conn, repair=args.repair)
-    elif args.command == "stats":
-        cmd_stats(conn, top_n=args.top)
-    elif args.command == "test":
-        cmd_test(conn, args.ip)
-    elif args.command == "unban":
-        cmd_unban(conn, args.ip)
-    elif args.command == "history":
-        cmd_history(HISTORY_DB_PATH, hours=args.hours)
-    elif args.command == "ping":
-        cmd_ping()
-    elif args.command == "json":
-        cmd_json(conn)
-    else:
-        parser.print_help()
-
-    conn.close()
+    conn = sqlite3.connect(db_path)
+    try:
+        if args.command == "sync":
+            return cmd_sync(conn, repair=args.repair)
+        if args.command == "unban":
+            return cmd_unban(conn, args.ip)
+        if args.command == "stats":
+            cmd_stats(conn, top_n=args.top)
+        elif args.command == "test":
+            cmd_test(conn, args.ip)
+        elif args.command == "json":
+            cmd_json(conn, history_db_path)
+        else:
+            cmd_list(conn, history_db_path)
+        return 0
+    finally:
+        conn.close()
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

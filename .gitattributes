@@ -1,0 +1,2 @@
+# Scripts need LF line endings to be executable on Linux
+*.py text eol=lf
