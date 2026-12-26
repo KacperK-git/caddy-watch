@@ -6,6 +6,7 @@ caddy-watch - Tail Caddy Docker JSON logs, apply rules, and ban IPs with nftable
 import os
 import sys
 import json
+import math
 import time
 import re
 import sqlite3
@@ -340,8 +341,8 @@ class Database:
         )
         self.conn.commit()
 
-    def count_recent_hits(self, ip: str, rule_id: int, window: float) -> int:
-        now = time.time()
+    def count_recent_hits(self, ip: str, rule_id: int, window: float, now: float) -> int:
+        """Count the hits within the window that ends at the given time."""
         cur = self.conn.execute(
             "SELECT COUNT(*) FROM rule_hits WHERE ip = ? AND rule_id = ? AND timestamp > ?",
             (ip, rule_id, now - window),
@@ -528,7 +529,7 @@ class LogDetector:
         try:
             inspect = subprocess.check_output(
                 ["docker", "inspect", container_name],
-                stderr=subprocess.DEVNULL, text=True,
+                stderr=subprocess.DEVNULL, text=True, timeout=30,
             )
             data = json.loads(inspect)
             if not data:
@@ -537,9 +538,8 @@ class LogDetector:
             if not log_path or not os.path.isfile(log_path):
                 raise RuntimeError(f"No LogPath for container '{container_name}'")
             return log_path
-        except subprocess.CalledProcessError as e:
-            print(f"[{timestamp()}] ERROR: docker inspect failed: {e}", file=sys.stderr)
-            sys.exit(1)
+        except (OSError, subprocess.SubprocessError) as e:
+            raise RuntimeError(f"docker inspect failed: {e}") from e
 
 
 def start_ping_listener(socket_path):
@@ -583,6 +583,7 @@ class CaddyWatch:
         self.unban_check_interval = config["unban_check_interval"]
         self.container_name = config["container_name"]
         self.log_path = config["log_path"]           # None = auto-detect
+        self.auto_detect_log = not self.log_path
         self.resume_progress = config["resume_progress"]
 
         # Paths
@@ -602,6 +603,7 @@ class CaddyWatch:
         self.rules_engine = RuleEngine(self.rules_file)
 
         # State for log tailing
+        self._log_file = None
         self.last_inode = None
         self.last_offset = 0
         self._partial_lines = {}    # stream name -> start of a line split by Docker
@@ -623,7 +625,7 @@ class CaddyWatch:
 
     def _save_checkpoint(self):
         """Upsert the current inode/offset into the checkpoint table."""
-        if not self.resume_progress or self.dry_run:
+        if not self.resume_progress or self.dry_run or self.last_inode is None:
             return
         conn = sqlite3.connect(self.history_db_path)
         conn.execute(
@@ -633,6 +635,64 @@ class CaddyWatch:
         )
         conn.commit()
         conn.close()
+
+    def _load_checkpoint(self):
+        """Continue at the saved offset if the checkpoint belongs to the open log file."""
+        conn = sqlite3.connect(self.history_db_path)
+        row = conn.execute("SELECT inode, offset, log_path FROM checkpoint WHERE id = 1").fetchone()
+        conn.close()
+        if row and row[0] == self.last_inode and row[2] == self.log_path:
+            self.last_offset = row[1]
+            self._log(f"Resumed from checkpoint - offset {self.last_offset}")
+        else:
+            self._log("Starting from beginning (new inode or no valid checkpoint)")
+
+    def _open_log(self):
+        """Open the current log file and start at its beginning."""
+        if self._log_file:
+            if self._log_file.name != self.log_path:
+                self._partial_lines.clear()     # Different container
+            self._log_file.close()
+        self._log_file = open(self.log_path, "rb")
+        self.last_inode = os.fstat(self._log_file.fileno()).st_ino
+        self.last_offset = 0
+
+    def _read_log(self):
+        """Process the complete lines added to the open log file since the last call."""
+        if self._log_file is None:
+            return
+        size = os.fstat(self._log_file.fileno()).st_size
+        if self.last_offset > size:
+            self._log("Log truncated, resetting offset.", force=True)
+            self._open_log()    # Reopen, or stale buffered data could be read again
+
+        # Binary files are split on b"\n" only. str.splitlines() also splits on
+        # characters like U+0085, which a client can put into a header.
+        self._log_file.seek(self.last_offset)
+        for line in self._log_file:
+            if not line.endswith(b"\n") or self._shutdown_event.is_set():
+                break   # Leave an incomplete last line for the next poll
+            self.last_offset += len(line)
+            try:
+                self._process_line(line.decode("utf-8", errors="replace"))
+            except Exception as e:
+                self._log_error(f"Failed to process line: {e}")
+            if self.last_offset >= size:
+                break
+
+    def _poll_log(self):
+        """Read new log lines, following log rotation and container recreation."""
+        if self.auto_detect_log and not os.path.exists(self.log_path):
+            # The container was recreated, so its log has a new path
+            self.log_path = LogDetector.find_log_path(self.container_name)
+            self._log(f"New log file: {self.log_path}", force=True)
+
+        current_inode = os.stat(self.log_path).st_ino if os.path.exists(self.log_path) else None
+        self._read_log()    # After a rotation, this reads the rest of the old file
+        if current_inode is not None and current_inode != self.last_inode:
+            self._log("Log rotated or new inode, resetting offset.", force=True)
+            self._open_log()
+            self._read_log()
 
     def _log(self, msg: str, force: bool = False):
         if not self.silent or force:
@@ -651,17 +711,21 @@ class CaddyWatch:
 
         for rule_idx, rule in matched:
             self.db.add_hit(ip, rule_idx, now)  # use actual event time
-            count = self.db.count_recent_hits(ip, rule_idx, rule["window"])
+            count = self.db.count_recent_hits(ip, rule_idx, rule["window"], now)
             if count >= rule["threshold"]:
+                ban_duration = rule["ban_duration"]
+                unban_time = now + ban_duration if ban_duration > 0 else float("inf")
+                remaining = unban_time - time.time()
+                if remaining <= 0:
+                    continue    # Old event, the ban would already be over
+
                 existing = self.db.get_ban(ip)
                 if existing:
                     self._log(f"IP {ip} already banned, skipping new hit.")
                     continue
 
-                ban_duration = rule["ban_duration"]
-                unban_time = now + ban_duration if ban_duration > 0 else float("inf")
                 self.db.add_ban(ip, unban_time, rule["description"])
-                self.nft.ban_ip(ip, ban_duration)
+                self.nft.ban_ip(ip, math.ceil(remaining) if ban_duration > 0 else 0)
                 self.decision_log.log_ban(ip, rule["description"], ban_duration, now)
 
     def _process_line(self, line: str):
@@ -691,7 +755,7 @@ class CaddyWatch:
             elif logger == "http.stdlib":
                 # TLS handshake errors. Match only the message, never the whole
                 # line, so that client-supplied text can't trigger these rules.
-                self._process_plaintext(str(entry.get("msg", "")))
+                self._process_plaintext(str(entry.get("msg", "")), self._event_time(entry))
         elif entry is None:
             self._process_plaintext(line)
 
@@ -703,37 +767,22 @@ class CaddyWatch:
         if ip is None:
             return
 
-        # Extract event time from Caddy JSON (ts is a Unix float)
-        event_time = entry.get("ts")
-        if event_time is None:
-            event_time = time.time()
-
         matched = self.rules_engine.evaluate(entry)
         if matched:
-            self._handle_matches(ip, matched, event_time)
+            self._handle_matches(ip, matched, self._event_time(entry))
 
-    def _process_plaintext(self, text: str):
+    def _process_plaintext(self, text: str, event_time: float = None):
         """Apply the plaintext rules to a log message."""
-        plain_matches = self.rules_engine.evaluate_plaintext(text)
-        if not plain_matches:
-            return
+        for rule_idx, rule, raw_ip in self.rules_engine.evaluate_plaintext(text):
+            ip = normalize_ip(raw_ip)
+            if ip is not None:
+                self._handle_matches(ip, [(rule_idx, rule)], event_time)
 
-        now = time.time()
-        for rule_idx, rule, ip in plain_matches:
-            ip = normalize_ip(ip)
-            if ip is None:
-                continue
-            self.db.add_hit(ip, rule_idx)
-            count = self.db.count_recent_hits(ip, rule_idx, rule["window"])
-            if count >= rule["threshold"]:
-                if self.db.get_ban(ip):
-                    self._log(f"IP {ip} already banned, skipping new hit.")
-                    continue
-                ban_duration = rule["ban_duration"]
-                unban_time = now + ban_duration if ban_duration > 0 else float("inf")
-                self.db.add_ban(ip, unban_time, rule["description"])
-                self.nft.ban_ip(ip, ban_duration)
-                self.decision_log.log_ban(ip, rule["description"], ban_duration, now)
+    @staticmethod
+    def _event_time(entry: dict) -> float | None:
+        """Return the Unix timestamp of a Caddy log entry, or None if it uses another time format."""
+        ts = entry.get("ts")
+        return ts if isinstance(ts, (int, float)) else None
 
     def _unban_loop(self):
         unban_db = Database(self.db_path, dry_run=self.dry_run)
@@ -761,8 +810,12 @@ class CaddyWatch:
             sys.exit(1)
 
         # Detect log path
-        if not self.log_path:
-            self.log_path = LogDetector.find_log_path(self.container_name)
+        if self.auto_detect_log:
+            try:
+                self.log_path = LogDetector.find_log_path(self.container_name)
+            except RuntimeError as e:
+                self._log_error(str(e))
+                sys.exit(1)
         self._log(f"Log file: {self.log_path}")
 
         # Load rules
@@ -789,67 +842,21 @@ class CaddyWatch:
 
         self._log(f"caddy-watch started (polling every {self.poll_interval}s).", force=True)
 
-        # Initialise inode tracking with optional checkpoint resume
-        if os.path.exists(self.log_path):
+        # Open the log, with optional checkpoint resume
+        use_checkpoint = self.resume_progress and not self.dry_run
+        if use_checkpoint:
             self._ensure_checkpoint_table()
-            current_inode = os.stat(self.log_path).st_ino
-            if self.resume_progress and not self.dry_run:
-                # Try to load saved progress
-                conn = sqlite3.connect(self.history_db_path)
-                cur = conn.execute("SELECT inode, offset, log_path FROM checkpoint WHERE id = 1")
-                row = cur.fetchone()
-                conn.close()
-                if row and row[0] == current_inode and row[2] == self.log_path:
-                    self.last_inode = row[0]
-                    self.last_offset = row[1]
-                    self._log(f"Resumed from checkpoint - offset {self.last_offset}")
-                else:
-                    self.last_inode = current_inode
-                    self.last_offset = 0
-                    self._log("Starting from beginning (new inode or no valid checkpoint)")
-            else:
-                self.last_inode = current_inode
-                # self.last_offset remains 0
+        if os.path.exists(self.log_path):
+            self._open_log()
+            if use_checkpoint:
+                self._load_checkpoint()
         else:
             self._log("Log file not found, will wait for it.")
 
         try:
             while not self._shutdown_event.is_set():
                 try:
-                    if not os.path.exists(self.log_path):
-                        self._shutdown_event.wait(self.poll_interval)
-                        continue
-
-                    stat = os.stat(self.log_path)
-                    current_inode = stat.st_ino
-                    current_size = stat.st_size
-
-                    # Rotation / truncation detection
-                    if self.last_inode != current_inode:
-                        self._log("Log rotated or new inode, resetting offset.", force=True)
-                        self.last_offset = 0
-                        self.last_inode = current_inode
-                    if self.last_offset > current_size:
-                        self._log("Log truncated, resetting offset.", force=True)
-                        self.last_offset = 0
-
-                    if self.last_offset < current_size:
-                        with open(self.log_path, "rb") as f:
-                            f.seek(self.last_offset)
-                            raw = f.read(current_size - self.last_offset)
-
-                        # Leave an incomplete last line for the next poll
-                        raw = raw[:raw.rfind(b"\n") + 1]
-                        self.last_offset += len(raw)
-
-                        # Split on b"\n" only. str.splitlines() also splits on characters
-                        # like U+0085, which a client can put into a header.
-                        for line in raw.split(b"\n"):
-                            try:
-                                self._process_line(line.decode("utf-8", errors="replace"))
-                            except Exception as e:
-                                self._log_error(f"Failed to process line: {e}")
-
+                    self._poll_log()
                     self._save_checkpoint()
 
                     # Periodic cleanup
