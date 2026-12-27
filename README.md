@@ -14,6 +14,7 @@ Features:
 - **Audit history** - optional separate database logging every ban/unban decision
 - **Easy to extend** - rules are simple JSON files
 - **Management companion** - `caddy‑manage.py` for inspecting, testing, syncing, and manually unbanning IPs
+- **Log analyzer** - `caddy‑analyze.py` finds what your rules miss, and tests new or changed rules on your real log
 
 ---
 
@@ -207,6 +208,60 @@ It reads the same SQLite databases and talks directly to nftables, so it needs r
 `ping` and `sync` exit with a non‑zero status when something is wrong, so they can be used in monitoring scripts. The packet counters shown by `stats` and `test` start from zero when caddy‑watch restarts.
 
 The tool finds the databases through the same `config.json` as caddy‑watch. Use `--config` before the command if yours is somewhere else.
+
+---
+
+## Log analyzer (`caddy‑analyze.py`)
+
+Helps you decide which rules to add or change, based on your own traffic. It uses the log parser and rule engine of `caddy-watch.py` (keep both in the same directory), so its results match what the daemon does. It only reads: it never bans anyone and never changes a file.
+
+| Command              | Question it answers                                                   |
+|----------------------|-----------------------------------------------------------------------|
+| `report` (default)   | What suspicious traffic do my rules miss? Is one client using many IPs? |
+| `rules`              | What does each rule catch, does it hit real visitors, what should I change? |
+| `suggest`            | Which new rules would help? Every suggestion is already tested on the log |
+| `test`               | What would this new or changed rule do?                               |
+| `ip <IP\|NETWORK>`   | What did this IP do, and why was it (not) banned?                     |
+| `match <URI>`        | Which rules match this URI? Doesn't need a log                        |
+| `top [LIST...]`      | Most common IPs, networks, URIs, failing paths, User-Agents, languages, hosts, status codes, searches |
+
+By default it reads the same log and rules as caddy‑watch, which needs `sudo`. You can also give it a copy of a log:
+
+    sudo ./caddy-analyze.py
+    sudo ./caddy-analyze.py rules --since 7d
+    ./caddy-analyze.py suggest -f caddy.log --rules rules.prod.json
+
+`-f` can be repeated and also accepts `.gz` files and `-` for stdin. `--top N` shows longer lists.
+
+### From suspicious traffic to a rule
+
+1. See what your rules miss, and look at one of the IPs:
+
+       sudo ./caddy-analyze.py
+       sudo ./caddy-analyze.py ip 198.51.100.7
+
+2. Get suggestions, or try your own pattern. `test` shows who would be banned with different thresholds and time windows, how many of them look like real visitors, and prints the finished rule:
+
+       sudo ./caddy-analyze.py suggest
+       sudo ./caddy-analyze.py test --pattern '(?i)^/cgi-bin(?:/|\?|$)' --description "CGI probes"
+       sudo ./caddy-analyze.py test --field ua --pattern '(?i)^FooBot' --threshold 2
+
+3. Copy the rule into your rules file and restart caddy‑watch.
+
+### Changing an existing rule
+
+`rules` reviews your whole rules file. Try its advice with `test --edit` and a part of the rule's description. It compares the changed rule with the current one:
+
+    sudo ./caddy-analyze.py rules
+    sudo ./caddy-analyze.py test --edit "Excessive 404" --threshold 3 --window 60
+
+To compare a complete alternative rules file, use `rules --rules other-rules.json`.
+
+### What to keep in mind
+
+- **"Looks like a real visitor" is an estimate.** It means a browser User-Agent with a language that loaded a page's scripts or styles (or sent `Sec-Fetch` headers), and whose requests mostly succeeded.
+- **The log only shows requests that got through.** A banned IP leaves no further traces, so an IP that was banned on its first request can't be judged.
+- **A rule that did nothing in this log isn't useless.** It may just wait for a rare attack.
 
 ---
 
