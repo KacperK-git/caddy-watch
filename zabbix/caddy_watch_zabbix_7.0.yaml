@@ -1,0 +1,313 @@
+zabbix_export:
+  version: '7.0'
+  template_groups:
+    - uuid: a571c0d144b14fd4a87a9d9b2aa9fcd6
+      name: Templates/Applications
+  templates:
+    - uuid: 503df2b3ef4f45dea798b0de49e92e4b
+      template: caddy-watch by Zabbix agent 2
+      name: caddy-watch by Zabbix agent 2
+      description: |-
+        Monitors caddy-watch: https://github.com/KacperK-git/caddy-watch
+
+        Setup:
+        1. Needs Zabbix agent 2 on the server that runs caddy-watch.
+        2. Add this line to a file in /etc/zabbix/zabbix_agent2.d/ and restart the agent:
+           UserParameter=caddy.metrics.json,python3 /usr/local/caddy-watch/caddy-manage.py json
+        3. Test it: zabbix_agent2 -t caddy.metrics.json
+        4. Link this template to the host.
+      groups:
+        - name: Templates/Applications
+      items:
+        - uuid: f9e201d9a70446f6923ea6f438e5cfcb
+          name: Caddy Raw JSON
+          key: caddy.metrics.json
+          delay: 1m
+          history: 31d
+          value_type: TEXT
+          trends: '0'
+          description: Output of 'caddy-manage.py json'. Needs a UserParameter in the agent configuration, see the template description. All other caddy-watch items are extracted from it.
+          preprocessing:
+            - type: CHECK_JSON_ERROR
+              parameters:
+                - $.error
+          tags:
+            - tag: component
+              value: caddy-watch
+          triggers:
+            - uuid: f80e44aacca9407aa9fc6789c400febc
+              expression: nodata(/caddy-watch by Zabbix agent 2/caddy.metrics.json,{$CADDY.WATCH.NODATA})=1
+              name: 'caddy-watch: No metrics received'
+              priority: AVERAGE
+              description: The agent returns no usable metrics. Check the UserParameter, and run 'caddy-manage.py json' as the zabbix user to see the error (for example missing read access to the databases).
+              manual_close: 'YES'
+              tags:
+                - tag: scope
+                  value: availability
+        - uuid: ec4c3320b7774b82887a146927d4a536
+          name: 'caddy-watch.service: State'
+          key: systemd.unit.info["{$CADDY.WATCH.SERVICE}"]
+          delay: 1m
+          history: 31d
+          value_type: CHAR
+          trends: '0'
+          description: 'State of the systemd service: active, inactive, failed, activating, ...'
+          tags:
+            - tag: component
+              value: caddy-watch
+          triggers:
+            - uuid: 0a9644a0e0024c65bc990a0298d348d7
+              expression: last(/caddy-watch by Zabbix agent 2/systemd.unit.info["{$CADDY.WATCH.SERVICE}"],#1)<>"active" and last(/caddy-watch by Zabbix agent 2/systemd.unit.info["{$CADDY.WATCH.SERVICE}"],#2)<>"active"
+              name: 'caddy-watch: Service is not running'
+              priority: HIGH
+              description: The systemd service was not active in the last two checks. Existing bans stay in the firewall until they expire, but nobody new gets banned.
+              manual_close: 'YES'
+              tags:
+                - tag: scope
+                  value: availability
+        - uuid: 8202ef999b2641ddab9b4e136a62cad7
+          name: caddy-watch.active_bans
+          type: DEPENDENT
+          key: caddy-watch.active_bans
+          delay: '0'
+          history: 90d
+          trends: 730d
+          value_type: UNSIGNED
+          description: IPs that are banned right now.
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - $.active_bans
+          master_item:
+            key: caddy.metrics.json
+          tags:
+            - tag: component
+              value: caddy-watch
+          triggers:
+            - uuid: 14a92d31dd9d4f658b1ce5724ed2ec3c
+              expression: max(/caddy-watch by Zabbix agent 2/caddy-watch.active_bans,1h)>=20 and last(/caddy-watch by Zabbix agent 2/caddy-watch.active_bans)<max(/caddy-watch by Zabbix agent 2/caddy-watch.active_bans,1h)*(1-{$CADDY.WATCH.BANS.DROP.PCT}/100)
+              name: 'caddy-watch: Active bans dropped sharply'
+              priority: HIGH
+              description: Many bans disappeared within an hour. The database may have been deleted, replaced or reset. It is normal if you removed bans on purpose, or if many bans expired together.
+              manual_close: 'YES'
+              tags:
+                - tag: scope
+                  value: notice
+        - uuid: 0a0196304e8d484c92cb44a5bb8d75b6
+          name: caddy-watch.ipv4_bans
+          type: DEPENDENT
+          key: caddy-watch.ipv4_bans
+          delay: '0'
+          history: 90d
+          trends: 730d
+          value_type: UNSIGNED
+          description: Banned IPv4 addresses.
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - $.ipv4_bans
+          master_item:
+            key: caddy.metrics.json
+          tags:
+            - tag: component
+              value: caddy-watch
+        - uuid: c4aec2130a4a46cda54d2a0316dec44f
+          name: caddy-watch.ipv6_bans
+          type: DEPENDENT
+          key: caddy-watch.ipv6_bans
+          delay: '0'
+          history: 90d
+          trends: 730d
+          value_type: UNSIGNED
+          description: Banned IPv6 addresses.
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - $.ipv6_bans
+          master_item:
+            key: caddy.metrics.json
+          tags:
+            - tag: component
+              value: caddy-watch
+        - uuid: 30bfd4f765444f1c8e04f38677d8a6e6
+          name: caddy-watch.persistent_bans
+          type: DEPENDENT
+          key: caddy-watch.persistent_bans
+          delay: '0'
+          history: 90d
+          trends: 730d
+          value_type: UNSIGNED
+          description: Bans that never expire (rules with ban_duration 0).
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - $.persistent_bans
+          master_item:
+            key: caddy.metrics.json
+          tags:
+            - tag: component
+              value: caddy-watch
+        - uuid: ae9155b57fb04d3ebb6d52a380783779
+          name: caddy-watch.total_historical_bans
+          type: DEPENDENT
+          key: caddy-watch.total_historical_bans
+          delay: '0'
+          history: 90d
+          trends: 730d
+          value_type: UNSIGNED
+          description: All bans ever issued, from the history database.
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - $.total_historical_bans
+          master_item:
+            key: caddy.metrics.json
+          tags:
+            - tag: component
+              value: caddy-watch
+          triggers:
+            - uuid: 653af7c3ba6440359e33763dfedff9fb
+              expression: last(/caddy-watch by Zabbix agent 2/caddy-watch.total_historical_bans)-min(/caddy-watch by Zabbix agent 2/caddy-watch.total_historical_bans,1h)>{$CADDY.WATCH.BANS.HOUR.MAX}
+              name: 'caddy-watch: Unusually many new bans'
+              priority: WARNING
+              description: More IPs than usual were banned within one hour. This is either an attack, or a rule that hits normal visitors. 'caddy-analyze.py rules --since 1h' shows which rule it was.
+              manual_close: 'YES'
+              tags:
+                - tag: scope
+                  value: security
+        - uuid: 0f923fc9688745a281b9e0d3a9e95a08
+          name: caddy-watch.ban_rate_24h
+          type: DEPENDENT
+          key: caddy-watch.ban_rate_24h
+          delay: '0'
+          history: 90d
+          trends: 730d
+          value_type: FLOAT
+          description: New bans per hour, averaged over the last 24 hours.
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - $.ban_rate_24h
+          master_item:
+            key: caddy.metrics.json
+          tags:
+            - tag: component
+              value: caddy-watch
+          units: '!bans/h'
+          triggers:
+            - uuid: 56de5aa26f7c4159949180b8f4abfd05
+              expression: max(/caddy-watch by Zabbix agent 2/caddy-watch.ban_rate_24h,{$CADDY.WATCH.SILENCE})=0 and count(/caddy-watch by Zabbix agent 2/caddy-watch.ban_rate_24h,1h:now-{$CADDY.WATCH.SILENCE})>0
+              name: 'caddy-watch: No new bans for a long time'
+              priority: INFO
+              description: Not a single ban in the last 24 hours, for as long as {$CADDY.WATCH.SILENCE}. On a public server that is unusual. Check with 'caddy-manage.py ping' whether the daemon still reads the log.
+              manual_close: 'YES'
+              tags:
+                - tag: scope
+                  value: notice
+              dependencies:
+                - name: 'caddy-watch: Service is not running'
+                  expression: last(/caddy-watch by Zabbix agent 2/systemd.unit.info["{$CADDY.WATCH.SERVICE}"],#1)<>"active" and last(/caddy-watch by Zabbix agent 2/systemd.unit.info["{$CADDY.WATCH.SERVICE}"],#2)<>"active"
+        - uuid: f3c7e75f36e04f1bb0535dc347bae391
+          name: caddy-watch.unban_rate_24h
+          type: DEPENDENT
+          key: caddy-watch.unban_rate_24h
+          delay: '0'
+          history: 90d
+          trends: 730d
+          value_type: FLOAT
+          description: Expired bans per hour, averaged over the last 24 hours.
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - $.unban_rate_24h
+          master_item:
+            key: caddy.metrics.json
+          tags:
+            - tag: component
+              value: caddy-watch
+          units: '!bans/h'
+        - uuid: 10e696cc323a4c2bb48ab722f541d301
+          name: caddy-watch.net_growth_rate
+          type: DEPENDENT
+          key: caddy-watch.net_growth_rate
+          delay: '0'
+          history: 90d
+          trends: 730d
+          value_type: FLOAT
+          description: New bans minus expired bans per hour, averaged over the last 24 hours.
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - $.net_growth_rate
+          master_item:
+            key: caddy.metrics.json
+          tags:
+            - tag: component
+              value: caddy-watch
+          units: '!bans/h'
+          triggers:
+            - uuid: c9f83b6e87b4448387e084bbc5793216
+              expression: last(/caddy-watch by Zabbix agent 2/caddy-watch.net_growth_rate)<0
+              name: caddy-watch.net_growth_rate has fallen below threshold
+              priority: WARNING
+              description: More bans expire than new ones are added, so the number of active bans is shrinking.
+      tags:
+        - tag: class
+          value: software
+        - tag: target
+          value: caddy-watch
+      macros:
+        - macro: '{$CADDY.WATCH.BANS.DROP.PCT}'
+          value: '50'
+          description: Alert if the active bans drop by more than this percentage within an hour.
+        - macro: '{$CADDY.WATCH.BANS.HOUR.MAX}'
+          value: '50'
+          description: Alert if more IPs than this are banned within an hour.
+        - macro: '{$CADDY.WATCH.NODATA}'
+          value: 10m
+          description: Alert if no metrics arrive for this long.
+        - macro: '{$CADDY.WATCH.SERVICE}'
+          value: caddy-watch.service
+          description: Name of the systemd service.
+        - macro: '{$CADDY.WATCH.SILENCE}'
+          value: 1d
+          description: Alert if the 24-hour ban rate stays at zero for this long.
+  graphs:
+    - uuid: b4cb75a6d9e7471d97c050eea941d13f
+      name: 'caddy-watch: Active bans'
+      graph_items:
+        - sortorder: '0'
+          drawtype: GRADIENT_LINE
+          color: 1A7C11
+          item:
+            host: caddy-watch by Zabbix agent 2
+            key: caddy-watch.active_bans
+        - sortorder: '1'
+          color: 2774A4
+          item:
+            host: caddy-watch by Zabbix agent 2
+            key: caddy-watch.ipv4_bans
+        - sortorder: '2'
+          color: F63100
+          item:
+            host: caddy-watch by Zabbix agent 2
+            key: caddy-watch.ipv6_bans
+    - uuid: 535d9864097b4135abd57435f9209584
+      name: 'caddy-watch: Ban rates (24h average)'
+      graph_items:
+        - sortorder: '0'
+          color: F63100
+          item:
+            host: caddy-watch by Zabbix agent 2
+            key: caddy-watch.ban_rate_24h
+        - sortorder: '1'
+          color: 2774A4
+          item:
+            host: caddy-watch by Zabbix agent 2
+            key: caddy-watch.unban_rate_24h
+        - sortorder: '2'
+          drawtype: BOLD_LINE
+          color: 1A7C11
+          item:
+            host: caddy-watch by Zabbix agent 2
+            key: caddy-watch.net_growth_rate
