@@ -207,5 +207,167 @@
     "ban_duration": 86400,
     "description": "Oversized URI (8 KB or more)",
     "tags": ["exploit", "oversized"]
+  },
+  {
+    "field": "request.uri",
+    "pattern": "(?i)^/{1,3}(?:cmd,/|GponForm/|HNAP1(?:[/?]|$)|goform/|boaform/|SDK/webLanguage|ISAPI/Security/|cgi-bin/luci(?:[/?;]|$)|ztp/cgi-bin|device\\.rsp(?:\\?|$)|shell\\?[^=&]*(?:\\+|%20|;)|ctrlt/DeviceUpgrade|UD/(?:act)?\\?|(?:picsdesc|wanipcn|tr064dev)\\.xml(?:\\?|$)|language/Swedish(?:\\$|%24)|RPC2_Login(?:\\?|$)|current_config/|onvif(?:-http/|/device_service)|System/configurationFile|Security/users\\?auth=|level/\\d+/exec/|webui/logoutconfirm|webui_wsma|webfig/|winbox\\.png|rom-0(?:\\?|$)|userRpm/|(?:stssys|currentsetting|Portal0000)\\.htm(?:\\?|$)|Main_Login\\.asp(?:\\?|$)|doc/page/login\\.asp|board\\.cgi\\?cmd=|setup\\.cgi\\?(?:next_file|todo)=|(?:hedwig|tmUnblock|apply_sec|localmenus)\\.cgi(?:\\?|$)|cgi-bin/(?:;|nobody/|supervisor/|(?:account_mgr|nas_sharing|mainfunction|cstecgi|authLogin)\\.cgi)|SiteLoader(?:[/?]|$)|Portal/Portal\\.mwsl|CSS/Miniweb|docs/cplugError|DevMgmt/DiscoveryTree)",
+    "threshold": 1,
+    "window": 60,
+    "ban_duration": 7776000,
+    "description": "Router and IoT exploit probes",
+    "tags": ["exploit", "iot"]
+  },
+  {
+    "field": "request.uri",
+    "pattern": "(?i)^/{1,3}(?:remote/(?:login|fgt_lang|hostcheck|saml/)|\\+CSC(?:OE|OT|OU)\\+|CSCOE/|\\+webvpn\\+|CACHE/(?:sdesktop|stc)/|dana(?:-na|-ws|-cached|/home)/|global-protect/(?:portal/|\\w+\\.esp)|ssl-vpn/\\w+\\.esp|sslmgr(?:\\?|$)|php/ztp_gate|unauth/(?:%|php/|\\.\\.)|vpn/(?:js/(?:gateway|rdx)|\\.\\./)|vpns/(?:portal|cfg)/|logon/LogonPoint|nf/auth/|p/u/doAuthentication|tmui/|mgmt/(?:tm|shared)/|sslvpn(?:Login\\.html|_logon\\.shtml|/)|sonicui/|cgi-bin/(?:jarrewrite\\.sh|(?:welcome|userLogin)(?:\\?|$))|api/sonicos|userportal/webpages|webconsole/webpages|clients/MyCRL|sra_(?:\\{|%7b)|mifs/|mics/(?:login|services/)|gsb/\\w+\\.php|api/v1/totp/user-backup-code|api/v2(?:\\.0)?/cmdb/|api/fabric/device|prx/000/|dataservice/(?:system|client)/|jsdm/|weblogin\\.cgi)",
+    "threshold": 1,
+    "window": 60,
+    "ban_duration": 7776000,
+    "description": "VPN and firewall appliance probes",
+    "tags": ["exploit", "vpn"]
+  },
+  {
+    "field": "request.uri",
+    "pattern": "(?i)^(?:(?:https?|ftp)://|[^/?*][^/?]*:\\d{1,5}$)",
+    "threshold": 1,
+    "window": 60,
+    "ban_duration": 7776000,
+    "description": "Open proxy probe",
+    "tags": ["scan", "proxy"]
+  },
+  {
+    "field": "request.uri",
+    "pattern": "(?i)^/[^?]*(?:eval-stdin\\.php|\\?(?:%ad|-)d(?:\\+|%20|=)|\\?(?:[^&]*&)*s=/?\\w+/(?:\\\\|%5c)*think(?:\\\\|%5c))|^/[^?]*\\?(?:[^&]*&)*(?!(?:q|s|k|w|wd|query|search\\w*|keywords?|terms?|text|find|title|subject|body|message|comment|description|summary|content|code|snippet|html|sql|prompt)=)[^&]*(?:pearcmd|\\+config-create\\+|allow_url_include|auto_prepend_file|(?:<|%3c)(?:\\?|%3f)(?:php|=|%3d|echo))",
+    "threshold": 1,
+    "window": 60,
+    "ban_duration": 7776000,
+    "description": "PHP exploit probes (PHPUnit, ThinkPHP, PHP-CGI, PEAR)",
+    "tags": ["exploit", "php"]
+  },
+  {
+    "field": "request.uri",
+    "pattern": "(?i)^/{1,3}(?:_ignition/execute-solution|_profiler/(?:phpinfo|empty|open)|_debugbar/open|debug/default/view|rails/info/(?:properties|routes)|(?:elmah|trace)\\.axd(?:[/?]|$)|@fs/(?:etc|proc)/|@fs/[^?]*(?:\\?(?:import&)?(?:raw|url|inline)\\?|/\\.(?:env|aws|ssh|kube|docker))|_fragment\\?_path=_controller(?:=|%3d)(?:php|system|exec|passthru|shell|file)|(?:nginx-status|stub_status|haproxy[-_;]?stats)(?:\\?|$))",
+    "threshold": 1,
+    "window": 60,
+    "ban_duration": 7776000,
+    "description": "Debug and server status pages",
+    "tags": ["scan", "debug"]
+  },
+  {
+    "field": "request.uri",
+    "pattern": "(?i)^/{1,3}(?:(?:admin\\w*|db|mysql|sql|database|tools?|web|www|public\\w*|html|xampp|php|pma|_+)/)?(?:_*php-?my-?admin|php-?my(?:sql|ad)\\w*|php(?:pgadmin|ldapadmin|redisadmin|redmin|ma)|my(?:sql)?-?admin|sql-?(?:web|php)?-?admin|(?:web-?)?db-?admin|pma\\d*|pmd/index\\.php|p/m/a|adminer(?:-[\\d.]+)?(?:-(?:mysql|en))*\\.php|sqlbuddy)(?:[-_.]?v?\\d[\\w.-]*|[-_](?:old|new|bak|backup|test))?(?:[/?]|$)",
+    "threshold": 1,
+    "window": 60,
+    "ban_duration": 7776000,
+    "description": "Database admin tool probes",
+    "tags": ["scan", "database"]
+  },
+  {
+    "field": "request.uri",
+    "pattern": "(?i)^/{1,3}(?:wls-wsat/|_async/Async|bea_wls_|ws_utc/|uddiexplorer/|OA_HTML/(?:SyncServlet|configurator/)|iam/governance/applicationmanagement|PSIGW/|developmentserver/metadatauploader|CTCWebService/|irj/\\w+\\.jsp|_layouts/1\\d/(?:ToolPane|spinstall)|_vti_pvt/|autodiscover/autodiscover\\.json(?:\\?|%3f)@|ecp/Current/exporttool|setup/setupadministrator|server-info\\.action|pages/(?:createpage-enter|doenterpage)variables|template/aui/text-inline|s/[^?]*/_/;/|struts2?-showcase/|(?:host-)?manager/(?:html|text)(?:[/?;]|$)|jmx-console(?:[/?]|$)|web-console/Invoker|invoker/(?:JMX|EJB|readonly)|axis2/axis2-admin|CFIDE/(?:administrator|adminapi|componentutils|wizards|debug|main|probe)|adminui/debug|crx/de|Telerik\\.(?:Web\\.UI\\.(?:WebResource\\.axd(?:\\?type=rau|$)|DialogHandler|SpellCheckHandler)|ReportViewer\\.axd)|(?:\\./)?RestAPI/(?:Logon|Connection)|zimbraAdmin(?:[/?]|$)|service/extension/backup|ui/(?:vropspluginui|h5-vsan)/|analytics/telemetry/ph/|casa/nodes/|catalog-portal/ui/oauth|goanywhere/lic|moveitisapi/|commandcenter/deploy|nacos/v1/auth|(?:jolokia|heapdump|functionRouter|xxl-job-admin)(?:[/?]|$))",
+    "threshold": 1,
+    "window": 60,
+    "ban_duration": 7776000,
+    "description": "Enterprise software exploit probes",
+    "tags": ["exploit", "enterprise"]
+  },
+  {
+    "field": "request.uri",
+    "pattern": "(?i)^/{1,3}(?:(?!(?:tags?|wiki|blog|posts?|docs?|man|topics?|category|questions?|articles?)/)[^/?]+/)?(?:\\.(?:aws|ssh|kube|azure|gnupg|docker|claude|cursor|codex|config/gcloud)/|\\.(?:htpasswd|git-credentials|netrc|npmrc|pypirc|pgpass|my\\.cnf|s3cfg|boto|dockercfg|vault-token|ftpconfig)(?:\\?|$)|\\.(?:bash|mysql)_history(?:\\?|$)|\\.remote-sync\\.json(?:\\?|$)|\\.vscode/sftp\\.json|sftp-config\\.json|id_(?:rsa|dsa|ecdsa|ed25519)(?:\\?|$)|(?:server|private|private_?key)\\.(?:key|pem)|(?:credentials|secrets?)\\.(?:json|ya?ml|toml|env|txt)(?:\\?|$)|(?:firebase|google|gcp|aws)[-_](?:adminsdk|service|credentials?|keys?|secrets?)[\\w-]{0,40}\\.json|service[-_]?account(?:[-_]?key)?\\.json|(?:passw(?:or)?ds?|passes|logins)\\.(?:txt|csv|xlsx?|dat|sql)(?:\\?|$)|(?:accounts|customers|users)\\.sql(?:\\?|$)|terraform\\.tf(?:state|vars)|web\\.config(?:\\.\\w{2,4})?(?:\\?|$)|sendgrid\\.env)",
+    "threshold": 1,
+    "window": 60,
+    "ban_duration": 7776000,
+    "description": "Private key, password and cloud credential probes",
+    "tags": ["scan", "sensitive"]
+  },
+  {
+    "field": "request.uri",
+    "pattern": "(?i)^/{1,3}(?:backups?/)?(?:(?:db|sql|mysql|site|www)?[-_]?(?:backups?|dump)|wwwroot|public_html|htdocs|website|www|db|database|mysql)(?:[-_.][0-9a-z]{1,12}){0,3}\\.(?:zip|rar|7z|tar|tgz|gz|bz2|sql|sqlite3?)(?:\\?|$)|^/{1,3}(?!(?:tags?|wiki|blog|posts?|docs?|man|topics?|category|questions?|articles?)/)(?:[^/?]+/){0,2}(?:error_log|(?:error|access|debug|laravel|php_errors?)\\.log)(?:\\?|$)",
+    "threshold": 1,
+    "window": 60,
+    "ban_duration": 7776000,
+    "description": "Backup archive, database dump and log file probes",
+    "tags": ["scan", "backup"]
+  },
+  {
+    "field": "request.uri",
+    "pattern": "(?i)^/(?:[^/?]*/){0,9}(?:(?:alfa(?:new)?|wso[\\d.]*|c99|r57|b374k|(?:web|php|mini)?shell\\d*|cmd|xleet|leafmailer[\\d.]*|indoxploit|marijuana|priv8|gel4y)\\.(?:php\\d?|phtml|aspx?|jsp)(?:[/?]|$)|alfacgiapi/|ALFA_DATA/)",
+    "threshold": 1,
+    "window": 60,
+    "ban_duration": 7776000,
+    "description": "Web shell probes",
+    "tags": ["exploit", "webshell"]
+  },
+  {
+    "field": "request.uri",
+    "pattern": "(?i)^[^?]*(?:%00|%0d%0a[\\w-]{1,40}(?::|%3a)|\\.\\.(?:;|\\\\|%5c)|/\\.\\.(?:/|%2f)\\.\\.(?:/|%2f)|%25(?:2e|4[1-9a-f]|5[0-9a]|6[1-9a-f]|7[0-9a])|/etc/(?:passwd|shadow)|/proc/self/|/(?:win|boot)\\.ini)",
+    "threshold": 1,
+    "window": 60,
+    "ban_duration": 7776000,
+    "description": "Path tricks and system files in the path",
+    "tags": ["exploit", "traversal"]
+  },
+  {
+    "field": "request.uri",
+    "pattern": "(?i)^/[^?]*\\?(?:[^&]*&)*(?!(?:q|s|k|w|wd|query|search\\w*|keywords?|terms?|text|find|title|subject|body|message|comment|description|summary|content|code|snippet|html|sql|prompt)=)[^&]*(?:(?:\\.{2,4}(?:/|%2f|\\\\|%5c){1,3}){3}|(?:php|phar|expect|gopher|dict)(?::|%3a)(?:/|%2f){2}|file(?::|%3a)(?:/|%2f){2,3}(?:etc|proc|root|home|var)\\b|169\\.254\\.169\\.254|metadata\\.google\\.internal|100\\.100\\.100\\.200)",
+    "threshold": 1,
+    "window": 60,
+    "ban_duration": 7776000,
+    "description": "File inclusion or internal address in a parameter",
+    "tags": ["exploit", "lfi", "ssrf"]
+  },
+  {
+    "field": "request.uri",
+    "pattern": "(?i)^/[^?]*(?:;|\\||`|\\$\\(|&&)(?:\\s|\\+|%20|%09|\\$\\{IFS\\})*(?:wget|curl|tftp|busybox|chmod|bash|sh)(?:\\s|\\+|%20|%09|\\$\\{IFS\\})|^/[^?]*\\?(?:[^&]*&)*(?!(?:q|s|k|w|wd|query|search\\w*|keywords?|terms?|text|find|title|subject|body|message|comment|description|summary|content|code|snippet|html|sql|prompt)=)[^&]*\\b(?:wget|curl|tftp|busybox|chmod)(?:\\s|\\+|%20|%09|\\$\\{IFS\\})+(?:-|https?(?::|%3a)|/tmp|wget|tftp|\\+?[0-7]{3}\\b|\\d{1,3}\\.\\d)",
+    "threshold": 1,
+    "window": 60,
+    "ban_duration": 7776000,
+    "description": "Command that downloads or runs a file",
+    "tags": ["exploit", "cmdi"]
+  },
+  {
+    "field": "request.uri",
+    "pattern": "(?i)^/[^?]*\\?(?:[^&]*&)*(?!(?:q|s|k|w|wd|query|search\\w*|keywords?|terms?|text|find|title|subject|body|message|comment|description|summary|content|code|snippet|html|sql|prompt)=)[^&]*(?:union(?:\\s|\\+|%20|/\\*\\*/)+(?:all(?:\\s|\\+|%20|/\\*\\*/)+)?select|(?:sleep|pg_sleep|benchmark|extractvalue|updatexml)(?:\\(|%28)|waitfor(?:\\s|\\+|%20)+delay|information_schema|xp_cmdshell|(?:'|%27)\\)*(?:\\s|\\+|%20)+(?:or|and)(?:\\s|\\+|%20)+(?:'|%27)?\\w{1,10}(?:'|%27)?(?:=|%3d))",
+    "threshold": 2,
+    "window": 60,
+    "ban_duration": 7776000,
+    "description": "SQL injection in a parameter",
+    "tags": ["exploit", "sqli"]
+  },
+  {
+    "field": "request.headers.User-Agent",
+    "pattern": "(?i)\\(\\)\\s*\\{|\\$\\{(?:jndi|\\$|lower|upper|env|sys|::-)|<\\?(?:php|=)|<script|union\\s+(?:all\\s+)?select|\\bsleep\\(\\d|\\{\\{.{1,40}\\}\\}|(?:\\.\\./){2}|[;|`]\\s*(?:wget|curl|bash|sh|nc|chmod|busybox)\\s|/bin/(?:ba)?sh",
+    "threshold": 1,
+    "window": 60,
+    "ban_duration": 7776000,
+    "description": "Exploit code in the User-Agent",
+    "tags": ["exploit", "bad-ua"]
+  },
+  {
+    "field": "request.headers.User-Agent",
+    "pattern": "(?i)\\b(?:nuclei|l9(?:explore|tcpid|scan)|leakix|censys|internet-?measurement|palo ?alto ?networks|cortex-xpanse|^expanse,|getodin|modat(?:scanner|\\.io)|netcraftsurvey|onyphe|shodan|zoomeye|dirsearch|ffuf|fuzz faster|feroxbuster|wfuzz|whatweb|wapiti|w3af|arachni|netsparker|appscan|commix|havij|fimap|skipfish|joomscan|jorgee|zmeu|muieblackcat|morfeus|libredtail|mozlila|custom-asynchttpclient|^hello,? ?world|nvdorz|krebsonsecurity|cypex\\.ai|visionheight|projectdiscovery|(?:security|vulnerability|port|audit)[-_ ]?scan|^python-(?:httpx|urllib)|^python/\\S+ aiohttp|^fasthttp)",
+    "threshold": 1,
+    "window": 60,
+    "ban_duration": 7776000,
+    "description": "More scanner and botnet User-Agents",
+    "tags": ["bad-ua", "scanner"]
+  },
+  {
+    "field": "request.uri",
+    "pattern": "(?i)^/{1,3}(?:nmaplowercheck|nmapuppercheck|nmap/folder/check|nice(?: |%20)ports|evox/about|odinhttpcall|teorema505|ab2[gh](?:\\?|$))",
+    "threshold": 1,
+    "window": 60,
+    "ban_duration": 7776000,
+    "description": "Requests only port scanners make",
+    "tags": ["scan", "uri"]
+  },
+  {
+    "type": "plaintext",
+    "pattern": "TLS handshake error from (?P<ip>\\S+):\\d+: tls: (?:oversized record received|client requested unsupported application protocols)",
+    "threshold": 2,
+    "window": 60,
+    "ban_duration": 604800,
+    "description": "TLS – oversized record or unknown application protocol",
+    "tags": ["tls", "scan"]
   }
 ]

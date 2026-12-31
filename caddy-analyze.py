@@ -37,6 +37,7 @@ SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 
 FIELDS = {
     "uri": "request.uri",
+    "host": "request.host",
     "ua": "request.headers.User-Agent",
     "lang": "request.headers.Accept-Language",
     "status": "status",
@@ -96,7 +97,7 @@ class Request:
             headers["User-Agent"] = [self.ua]
         if self.lang:
             headers["Accept-Language"] = [self.lang]
-        entry = {"request": {"uri": self.uri, "headers": headers}, "status": self.status}
+        entry = {"request": {"uri": self.uri, "host": self.host, "headers": headers}, "status": self.status}
         if self.ctype:
             entry["resp_headers"] = {"Content-Type": [self.ctype]}
         return entry

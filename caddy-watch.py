@@ -380,6 +380,7 @@ class RuleEngine:
     """Loads, stores, and applies detection rules."""
     SUPPORTED_FIELDS = (
         "request.uri",
+        "request.host",
         "request.headers.User-Agent",
         "request.headers.Accept-Language",
         "status",

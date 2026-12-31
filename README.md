@@ -48,7 +48,7 @@ If the config or the rules file is invalid, caddy‑watch refuses to start and l
 
 Detection rules are defined in a JSON file (`rules.json` by default). The repository ships with two ready‑to‑use files:
 
-- **`rules.json`** - a set of “universal” rules that work well for most public web servers: TLS handshake errors, common vulnerability probes, known scanner user‑agents, etc.
+- **`rules.json`** - a set of “universal” rules that work well for most public web servers: TLS handshake errors, common vulnerability probes, known scanner user‑agents, etc. Remove the rules for software you run yourself (e.g. phpMyAdmin), or they ban you too.
 - **`rules.extended.json`** - additional rules, tailored to my specific traffic patterns (e.g. blocking certain `Accept-Language` headers, aggressive bot user‑agents, and less common probes). Use these as inspiration or modify them for your own needs.
 
 You can point caddy‑watch to either file by changing `rules_file` in `config.json`, or merge them together as you like.
@@ -58,7 +58,7 @@ You can point caddy‑watch to either file by changing `rules_file` in `config.j
 
 There are two kinds of rules:
 
-1. **JSON access‑log rules** (`"type": "json_access"`) - look at a specific Caddy log field (like `request.uri`, `request.headers.User-Agent`, etc.). If the regex matches, a hit is counted for the remote IP.
+1. **JSON access‑log rules** (`"type": "json_access"`) - look at one field of the Caddy log: `request.uri`, `request.host`, `request.headers.User-Agent`, `request.headers.Accept-Language`, `status` or `resp_headers.Content-Type`. If the regex matches, a hit is counted for the remote IP.
 
 2. **Plain‑text rules** (`"type": "plaintext"`) - work on raw log lines (e.g. Caddy’s standard error log). The regex **must** include a named capture group `(?P<ip>…)` so the offending address can be extracted.
 
@@ -94,6 +94,18 @@ Every rule defines a `threshold`, a time `window` (in seconds), and a `ban_durat
       "window": 60,
       "ban_duration": 604800,
       "description": "TLS - SSLv2 handshake attempt"
+    }
+
+    // JSON access‑log: ban clients that ask for the server's IP instead of a domain.
+    // This includes you, if you open your server by its IP in a browser.
+    {
+      "type": "json_access",
+      "field": "request.host",
+      "pattern": "^(?:\\d{1,3}(?:\\.\\d{1,3}){3}|\\[[0-9a-fA-F:.]+\\])?(?::\\d+)?$",
+      "threshold": 1,
+      "window": 60,
+      "ban_duration": 7776000,
+      "description": "Request to the server's IP (or no host) instead of a domain"
     }
 
 Browse the provided `rules.json` and `rules.extended.json` for many more real‑world examples.
