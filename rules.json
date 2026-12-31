@@ -198,5 +198,14 @@
     "ban_duration": 7776000,
     "description": "Server status & health endpoint probes",
     "tags": ["scan", "uri"]
+  },
+  {
+    "field": "request.uri",
+    "pattern": "^.{8192}",
+    "threshold": 3,
+    "window": 60,
+    "ban_duration": 86400,
+    "description": "Oversized URI (8 KB or more)",
+    "tags": ["exploit", "oversized"]
   }
 ]

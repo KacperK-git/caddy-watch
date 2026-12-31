@@ -30,7 +30,7 @@ All keys are optional - defaults are tuned for a typical setup.
       "log_path": null,
       "history_db_enable": true,
       "resume_progress": true,
-      "allowlist": ["203.0.113.7", "192.168.0.0/16"],
+      "allowlist": ["203.0.113.7", "198.51.100.0/24"],
       "rules_file": "rules.json",
       "db_path": "caddy-watch.db",
       "history_db_path": "caddy-watch-history.db"
@@ -38,7 +38,7 @@ All keys are optional - defaults are tuned for a typical setup.
 
 - `log_path` - set to `null` and the script auto‑detects the Caddy container log via `docker inspect`.
 - `resume_progress` - when `true`, caddy‑watch remembers the last file offset and inode so it never re‑reads old log entries.
-- `allowlist` - IPs and networks that are never banned. **Add your own IP here**, because a ban blocks all traffic from that IP, including SSH. Existing bans of these IPs are lifted on the next start.
+- `allowlist` - IPs and networks that are never banned. **Add your own IP here**, because a ban blocks all traffic from that IP, including SSH. Existing bans of these IPs are lifted on the next start. Local addresses (private networks, VPNs, Docker) are never banned anyway.
 
 If the config or the rules file is invalid, caddy‑watch refuses to start and leaves the existing bans in place.
 
@@ -65,6 +65,8 @@ There are two kinds of rules:
    Caddy logs TLS handshake errors only at the `DEBUG` level. The TLS rules need the [`debug` global option](https://caddyserver.com/docs/caddyfile/options#debug), which makes the log a lot larger.
 
 URI rules are checked against the URI as logged, and also with a decoded path (`/%2eenv` → `/.env`). The query string is never decoded, so write patterns for it in their encoded form.
+
+Rules only see the first 8192 characters of a value, so that huge requests can't slow caddy‑watch down. The “Oversized URI” rule in `rules.json` bans clients that keep sending longer URIs. Keep it in your own rules file, or attacks could hide behind that limit. It ignores single ones, because they can also be a long text pasted into a search field.
 
 If several rules trigger, the longest ban wins. Every rule needs its own `description`, because hits are counted under it.
 
@@ -163,7 +165,7 @@ Stop the process with `SIGINT` (Ctrl+C) or `SIGTERM`. It will shut down graceful
 
 1. caddy‑watch locates the Caddy container log file using `docker inspect`. It follows log rotation and finds the new log when the container is recreated.
 2. It reads new lines as they appear. Each line is first tried as JSON (Caddy access log); plain‑text rules are checked against TLS errors and lines that aren't JSON.
-3. Hits are stored in an SQLite database with sliding windows. When an IP crosses a threshold, it is immediately banned via `nftables`.
+3. Hits are counted in memory with sliding windows. When an IP crosses a threshold, it is immediately banned via `nftables`.
 4. Bans live in the nftables table `inet caddy_watch` and expire there by themselves. On every start, the table is rebuilt from the database, so each ban keeps its remaining time. If something else removes the table (e.g. `nft flush ruleset`), it is restored.
 5. Optionally, every ban/unban event is logged to a history database for auditing.
 
@@ -269,7 +271,6 @@ To compare a complete alternative rules file, use `rules --rules other-rules.jso
 
 ### Main state database (`caddy-watch.db`)
 - `bans` - currently active bans with expiration timestamps.
-- `rule_hits` - recent hits used for rate‑limiting.
 
 ### History database (`caddy-watch-history.db`)
 - `decisions` - audit log of bans and unbans.

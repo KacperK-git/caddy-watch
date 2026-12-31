@@ -50,13 +50,9 @@ def normalize_ip(value: str) -> str | None:
     if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped:
         address = address.ipv4_mapped
 
-    # Never automatically ban loopback or special-purpose addresses.
-    if (
-            address.is_loopback
-            or address.is_unspecified
-            or address.is_multicast
-            or address.is_link_local
-    ):
+    # Only public addresses can be attackers. Local ones belong to the server, a VPN or Docker,
+    # which may replace the IPs of all IPv6 visitors with its own gateway address.
+    if not address.is_global or address.is_multicast:
         return None
     return str(address)
 
@@ -90,9 +86,13 @@ def load_config(config_path: str = None) -> dict:
     if os.path.isfile(path):
         try:
             with open(path, "r") as f:
-                config.update(json.load(f))     # User values override defaults
+                user_config = dict(json.load(f))
         except (OSError, ValueError, TypeError) as e:
             sys.exit(f"[{timestamp()}] ERROR: Could not read config '{path}': {e}")
+        unknown = user_config.keys() - config.keys()
+        if unknown:     # A typo in e.g. "allowlist" would silently turn it off
+            sys.exit(f"[{timestamp()}] ERROR: Unknown key in config '{path}': {', '.join(sorted(unknown))}")
+        config.update(user_config)      # User values override defaults
         print(f"[{timestamp()}] Using config '{path}'.")
     elif config_path:
         sys.exit(f"[{timestamp()}] ERROR: Config file '{config_path}' not found.")
@@ -114,6 +114,15 @@ def load_config(config_path: str = None) -> dict:
 # An active ban is only replaced by one that lasts at least this much longer (seconds).
 # Otherwise every further hit would extend it a little.
 MIN_BAN_EXTENSION = 3600
+
+# Rules only see the beginning of longer values. Caddy accepts about 1 MB of headers by default,
+# and checking all of that could take seconds for every request.
+# The rule "Oversized URI" bans clients that keep sending longer URIs, so attacks can't hide there.
+MAX_FIELD_LENGTH = 8192
+
+# Save the log position at most this often (seconds), to spare the disk. After a crash, the lines
+# since then are read again. That's harmless, because the hits were only counted in memory.
+CHECKPOINT_INTERVAL = 10
 
 
 class NoopDecisionLogger:
@@ -335,49 +344,12 @@ class Database:
                 rule_desc TEXT
             )
         """)
-        self.conn.execute("""
-            CREATE TABLE IF NOT EXISTS rule_hits (
-                ip TEXT,
-                rule_id INTEGER,
-                timestamp REAL
-            )
-        """)
-        # Index for efficient cleanup queries
-        self.conn.execute("""
-            CREATE INDEX IF NOT EXISTS idx_rule_hits_cleanup ON rule_hits (timestamp)
-        """)
-        # Index for counting the hits of one IP and rule
-        self.conn.execute("""
-            CREATE INDEX IF NOT EXISTS idx_rule_hits_lookup ON rule_hits (ip, rule_id, timestamp)
-        """)
+        self.conn.execute("DROP TABLE IF EXISTS rule_hits")     # From older versions
         self.conn.execute("PRAGMA journal_mode=WAL")
-        self.conn.commit()
-
-    def commit(self):
         self.conn.commit()
 
     def close(self):
         self.conn.close()
-
-    def cleanup_old_hits(self, window: float):
-        now = time.time()
-        self.conn.execute("DELETE FROM rule_hits WHERE timestamp < ?", (now - window,))
-        self.conn.commit()
-
-    def add_hit(self, ip: str, rule_id: str, ts: float):
-        """Store a hit. The caller commits, so that many hits can share one transaction."""
-        self.conn.execute(
-            "INSERT INTO rule_hits (ip, rule_id, timestamp) VALUES (?, ?, ?)",
-            (ip, rule_id, ts),
-        )
-
-    def count_recent_hits(self, ip: str, rule_id: str, window: float, now: float) -> int:
-        """Count the hits within the window that ends at the given time."""
-        cur = self.conn.execute(
-            "SELECT COUNT(*) FROM rule_hits WHERE ip = ? AND rule_id = ? AND timestamp > ?",
-            (ip, rule_id, now - window),
-        )
-        return cur.fetchone()[0]
 
     def get_ban(self, ip: str):
         cur = self.conn.execute("SELECT unban_time, rule_desc FROM bans WHERE ip = ?", (ip,))
@@ -494,17 +466,19 @@ class RuleEngine:
     def evaluate(self, parsed_log: dict) -> list[dict]:
         """Return every matching JSON access rule."""
         matches = []
+        values = {field: value[:MAX_FIELD_LENGTH] for field in self.SUPPORTED_FIELDS
+                  if (value := self.extract_field(parsed_log, field)) is not None}
 
         # Also check URI rules against the decoded path (/%2eenv -> /.env).
         # The query stays encoded, or ordinary searches would look like exploits.
-        uri = self.extract_field(parsed_log, "request.uri") or ""
+        uri = values.get("request.uri", "")
         path, sep, query = uri.partition("?")
         decoded_uri = unquote(path) + sep + query
 
         for rule in self.rules:
             if rule.get("type") != "json_access":
                 continue
-            value = self.extract_field(parsed_log, rule["field"])
+            value = values.get(rule["field"])
             if value is None:
                 continue
             found = rule["_compiled"].search(value)
@@ -534,6 +508,33 @@ class RuleEngine:
         if not self.rules:
             return 3600
         return max(r["window"] for r in self.rules)
+
+
+class HitCounter:
+    """
+    Counts the rule hits of each IP in memory. They only matter for a short time,
+    so losing them on a restart is fine, and a flood of requests causes no disk writes.
+    """
+    def __init__(self):
+        self._times = {}    # (ip, rule ID) -> times of the last hits, never more than the threshold
+
+    def add(self, ip: str, rule: dict, now: float) -> bool:
+        """Count a hit. If the IP reached the threshold, return True and start again from zero."""
+        key = (ip, rule["_id"])
+        times = self._times.setdefault(key, [])
+        times.append(now)
+        if len(times) < rule["threshold"]:
+            return False
+        if times[0] > now - rule["window"]:
+            del self._times[key]
+            return True
+        del times[0]
+        return False
+
+    def cleanup(self, max_window: float):
+        """Forget hits that are too old for any rule."""
+        oldest = time.time() - max_window
+        self._times = {key: times for key, times in self._times.items() if times[-1] > oldest}
 
 
 class LogDetector:
@@ -615,6 +616,7 @@ class CaddyWatch:
         self.nft = NftablesManager(dry_run=self.dry_run)
         self.db = Database(self.db_path, dry_run=self.dry_run)
         self.rules_engine = RuleEngine(self.rules_file)
+        self.hits = HitCounter()
 
         # State for log tailing
         self._log_file = None
@@ -622,6 +624,7 @@ class CaddyWatch:
         self.last_offset = 0
         self._partial_lines = {}    # stream name -> start of a line split by Docker
         self._saved_checkpoint = None
+        self._next_checkpoint = 0
         self._last_poll = time.monotonic()
 
     def _ensure_checkpoint_table(self):
@@ -639,10 +642,15 @@ class CaddyWatch:
         conn.commit()
         conn.close()
 
-    def _save_checkpoint(self):
-        """Upsert the current inode/offset into the checkpoint table, if it changed."""
+    def _save_checkpoint(self, force: bool = False):
+        """Upsert the current inode/offset into the checkpoint table, if it changed and is due."""
         if not self.resume_progress or self.dry_run or self.last_inode is None:
             return
+        if not force and time.monotonic() < self._next_checkpoint:
+            return
+        if self._partial_lines:
+            return      # Don't resume in the middle of a line that Docker split
+        self._next_checkpoint = time.monotonic() + CHECKPOINT_INTERVAL
         checkpoint = (self.last_inode, self.last_offset, self.log_path)
         if checkpoint == self._saved_checkpoint:
             return
@@ -698,11 +706,11 @@ class CaddyWatch:
             except Exception as e:
                 self._log_error(f"Failed to process line: {e}")
             if count % 1000 == 0:
-                self.db.commit()    # Don't lock the database during a long backlog
+                # Don't wait for the end of a long backlog
                 self._last_poll = time.monotonic()
+                self._save_checkpoint()
             if self.last_offset >= size:
                 break
-        self.db.commit()
 
     def _poll_log(self):
         """Read new log lines, following log rotation and container recreation."""
@@ -747,11 +755,7 @@ class CaddyWatch:
             return
         now = event_time if event_time is not None else time.time()
 
-        triggered = []
-        for rule in matched:
-            self.db.add_hit(ip, rule["_id"], now)  # use actual event time
-            if self.db.count_recent_hits(ip, rule["_id"], rule["window"], now) >= rule["threshold"]:
-                triggered.append(rule)
+        triggered = [rule for rule in matched if self.hits.add(ip, rule, now)]  # use actual event time
         if not triggered:
             return
 
@@ -771,7 +775,7 @@ class CaddyWatch:
         if not self.nft.ban_ip(ip, unban_time):
             # The table was probably removed by something else. Restore it and try again.
             if not self._restore_bans() or not self.nft.ban_ip(ip, unban_time):
-                self._log_error(f"Could not ban {ip}, will retry on its next hit.")
+                self._log_error(f"Could not ban {ip}, will retry when it triggers a rule again.")
                 return
         self.db.add_ban(ip, unban_time, rule["description"])
         self.decision_log.log_ban(ip, rule["description"], rule["ban_duration"], now)
@@ -917,10 +921,7 @@ class CaddyWatch:
                     self._poll_log()
                     self._last_poll = time.monotonic()
                     self._save_checkpoint()
-
-                    # Periodic cleanup
-                    max_window = self.rules_engine.max_window()
-                    self.db.cleanup_old_hits(max_window)
+                    self.hits.cleanup(self.rules_engine.max_window())
 
                 except Exception as e:
                     self._log_error(f"Main loop error: {e}")
@@ -933,7 +934,7 @@ class CaddyWatch:
             # Graceful shutdown
             self._log("Shutting down workers...", force=True)
             self._shutdown_event.set()
-            self._save_checkpoint()
+            self._save_checkpoint(force=True)
             self.db.close()
             self.decision_log.shutdown()
             self._log("Shutdown complete.", force=True)

@@ -946,6 +946,7 @@ def parse_args():
 def main():
     signal.signal(signal.SIGPIPE, signal.SIG_DFL)   # Allow "... | head"
     args = parse_args()
+    os.nice(19)     # This can take minutes on a small server, so let Caddy go first
     with contextlib.redirect_stdout(io.StringIO()):
         config = cw.load_config(args.config)
 

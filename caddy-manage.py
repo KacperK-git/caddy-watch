@@ -139,7 +139,6 @@ def get_active_bans(conn):
 
 def remove_ban(conn, ip):
     conn.execute("DELETE FROM bans WHERE ip = ?", (ip,))
-    conn.execute("DELETE FROM rule_hits WHERE ip = ?", (ip,))   # Start counting from zero
     conn.commit()
 
 
@@ -513,7 +512,8 @@ def main():
         return cmd_history(history_db_path, hours=args.hours)
 
     if not os.path.exists(db_path):
-        print(f"Database not found at {db_path}. Is caddy-watch running?")
+        message = f"Database not found at {db_path}. Is caddy-watch running?"
+        print(json.dumps({"error": message}) if args.command == "json" else message)    # Zabbix expects JSON
         return 1
 
     # Root needed for nftables operations
